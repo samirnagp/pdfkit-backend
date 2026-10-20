@@ -3,5 +3,5 @@ cd pdfkit-backend
    git add .
    git commit -m "backend"
    git branch -M main
-   git remote add origin https://github.com/USERNAME/pdfkit-backend.git
+   git remote add origin https://github.com/samirnagp/pdfkit-backend.git
    git push -u origin main
