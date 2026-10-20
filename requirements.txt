@@ -1,0 +1,6 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+pdf2docx>=0.5.8
+pikepdf>=9.0
+ocrmypdf>=16.0
