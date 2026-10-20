@@ -31,13 +31,6 @@ TMP_TTL = 3600                                              # sweep leftovers ol
 jobs = threading.BoundedSemaphore(MAX_JOBS)
 
 app = FastAPI(title="PDFKit API", docs_url="/docs")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=ORIGINS,
-    allow_methods=["POST", "GET"],
-    allow_headers=["*"],
-    expose_headers=["Content-Disposition"],
-)
 
 # ---- Simple in-memory per-IP rate limit ----
 _hits = defaultdict(deque)
@@ -56,6 +49,16 @@ async def rate_limit(request: Request, call_next):
             return JSONResponse({"detail": "Too many requests. Please wait a minute."}, status_code=429)
         q.append(now)
     return await call_next(request)
+
+
+# Added last = outermost, so every response (even 429) carries CORS headers
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ORIGINS,
+    allow_methods=["POST", "GET"],
+    allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
+)
 
 
 # ---- Housekeeping: remove stale temp folders if a request died mid-way ----
@@ -115,6 +118,14 @@ def process(up: UploadFile, exts: set, work):
             out, media, suffix = work(workdir, src)
         finally:
             jobs.release()
+    except HTTPException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
+    except Exception:
+        shutil.rmtree(workdir, ignore_errors=True)
+        log.exception("Unexpected error")
+        # HTTPException keeps the CORS headers, so the browser shows a real message
+        raise HTTPException(500, "Unexpected server error.")
     except BaseException:
         shutil.rmtree(workdir, ignore_errors=True)
         raise
