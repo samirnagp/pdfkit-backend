@@ -1,7 +1,32 @@
-
-   git init
-   git add .
-   git commit -m "backend"
-   git branch -M main
-   git remote add origin https://github.com/samirnagp/pdfkit-backend
-   git push -u origin main
+services:
+  pdfkit-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pdfkit-api:latest
+    ports:
+      - "${HOST_PORT:-8000}:8000"
+    env_file:
+      - path: .env.example
+        required: false
+      - path: .env
+        required: false
+    environment:
+      PORT: 8000
+    restart: unless-stopped
+    init: true
+    mem_limit: 2g
+    cpus: 2
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
