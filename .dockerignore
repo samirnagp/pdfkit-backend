@@ -2,3 +2,7 @@ __pycache__
 *.pyc
 .env
 .git
+node_modules
+.wrangler
+src
+wrangler.jsonc
