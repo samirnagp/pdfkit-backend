@@ -1,0 +1,297 @@
+"""PDFKit backend: server-side conversions (Office <-> PDF, OCR, compress, protect)."""
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import zipfile
+from collections import defaultdict, deque
+from pathlib import Path
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.background import BackgroundTask
+
+log = logging.getLogger("pdfkit")
+logging.basicConfig(level=logging.INFO)
+
+# ---- Config (all overridable with environment variables) ----
+MAX_MB = int(os.getenv("MAX_UPLOAD_MB", "25"))
+TIMEOUT = int(os.getenv("CONVERT_TIMEOUT", "120"))          # seconds per external command
+RATE = int(os.getenv("RATE_LIMIT_PER_MIN", "20"))           # requests per IP per minute
+MAX_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "2"))       # heavy jobs at once
+MAX_PAGES = int(os.getenv("MAX_IMAGE_PAGES", "100"))        # PDF -> JPG page cap
+ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+TMP_TTL = 3600                                              # sweep leftovers older than 1 h
+
+jobs = threading.BoundedSemaphore(MAX_JOBS)
+
+# LibreOffice is slow to start with a brand-new profile, so every request reuses one profile.
+# A shared profile can run only one conversion at a time, hence the lock.
+LO_PROFILE = Path(os.getenv("LO_PROFILE") or Path.home() / "lo_profile")
+office_lock = threading.Lock()
+
+app = FastAPI(title="PDFKit API", docs_url="/docs")
+
+# ---- Simple in-memory per-IP rate limit ----
+_hits = defaultdict(deque)
+
+
+@app.middleware("http")
+async def rate_limit(request: Request, call_next):
+    if request.method == "POST":
+        fwd = request.headers.get("x-forwarded-for", "")
+        ip = fwd.split(",")[0].strip() or (request.client.host if request.client else "?")
+        now = time.time()
+        q = _hits[ip]
+        while q and now - q[0] > 60:
+            q.popleft()
+        if len(q) >= RATE:
+            return JSONResponse({"detail": "Too many requests. Please wait a minute."}, status_code=429)
+        q.append(now)
+    return await call_next(request)
+
+
+# Added last = outermost, so every response (even 429) carries CORS headers
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ORIGINS,
+    allow_methods=["POST", "GET"],
+    allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
+)
+
+
+# ---- Housekeeping: remove stale temp folders if a request died mid-way ----
+def _sweeper():
+    while True:
+        time.sleep(600)
+        cutoff = time.time() - TMP_TTL
+        for d in Path(tempfile.gettempdir()).glob("pdfkit_*"):
+            try:
+                if d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d, ignore_errors=True)
+            except OSError:
+                pass
+
+
+threading.Thread(target=_sweeper, daemon=True).start()
+
+
+# ---- Helpers ----
+def run(cmd):
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=TIMEOUT, check=True)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "Conversion timed out. Try a smaller file.")
+    except subprocess.CalledProcessError as e:
+        log.error("%s failed: %s", cmd[0], e.stderr.decode(errors="ignore")[-500:])
+        raise HTTPException(422, "Could not process this file. It may be corrupt or protected.")
+
+
+def save_upload(up: UploadFile, workdir: Path, exts: set) -> Path:
+    ext = Path(up.filename or "").suffix.lower()
+    if ext not in exts:
+        raise HTTPException(415, f"Unsupported file type. Allowed: {', '.join(sorted(exts))}")
+    dest = workdir / f"input{ext}"  # never use the client's filename on disk
+    size = 0
+    with open(dest, "wb") as f:
+        while chunk := up.file.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_MB * 1024 * 1024:
+                raise HTTPException(413, f"File too large (max {MAX_MB} MB).")
+            f.write(chunk)
+    if ext == ".pdf":
+        with open(dest, "rb") as f:
+            if b"%PDF" not in f.read(1024):
+                raise HTTPException(400, "This does not look like a valid PDF.")
+    return dest
+
+
+def process(up: UploadFile, exts: set, work):
+    """Save upload -> run work(workdir, src) -> stream result -> delete temp files."""
+    workdir = Path(tempfile.mkdtemp(prefix="pdfkit_"))
+    try:
+        src = save_upload(up, workdir, exts)
+        if not jobs.acquire(timeout=30):
+            raise HTTPException(503, "Server is busy. Please try again shortly.")
+        try:
+            t0 = time.time()
+            out, media, suffix = work(workdir, src)
+            log.info("%s finished in %.1fs", getattr(work, "__name__", "job"), time.time() - t0)
+        finally:
+            jobs.release()
+    except HTTPException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
+    except Exception:
+        shutil.rmtree(workdir, ignore_errors=True)
+        log.exception("Unexpected error")
+        # HTTPException keeps the CORS headers, so the browser shows a real message
+        raise HTTPException(500, "Unexpected server error.")
+    except BaseException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(up.filename or "file").stem)[:60] or "file"
+    return FileResponse(
+        out,
+        media_type=media,
+        filename=f"{stem}{suffix}",
+        background=BackgroundTask(shutil.rmtree, workdir, True),
+    )
+
+
+# ---- Conversion workers: each returns (output_path, media_type, filename_suffix) ----
+PDF = "application/pdf"
+
+
+def office_to_pdf(workdir: Path, src: Path):
+    with office_lock:
+        run([
+            "soffice", f"-env:UserInstallation=file://{LO_PROFILE}",
+            "--headless", "--norestore", "--convert-to", "pdf",
+            "--outdir", str(workdir), str(src),
+        ])
+    out = workdir / "input.pdf"
+    if not out.exists():
+        raise HTTPException(422, "Conversion failed.")
+    return out, PDF, ".pdf"
+
+
+def _warm_up():
+    """Create the LibreOffice profile at start-up so the first real conversion is fast."""
+    try:
+        with office_lock:
+            subprocess.run(["soffice", f"-env:UserInstallation=file://{LO_PROFILE}", "--headless",
+                            "--norestore", "--terminate_after_init"], capture_output=True, timeout=120)
+        log.info("LibreOffice warmed up")
+    except Exception as e:
+        log.warning("LibreOffice warm-up skipped: %s", e)
+
+
+threading.Thread(target=_warm_up, daemon=True).start()
+
+
+def pdf_to_word(workdir: Path, src: Path):
+    from pdf2docx import Converter
+    out = workdir / "output.docx"
+    try:
+        cv = Converter(str(src))
+        try:
+            cv.convert(str(out))
+        finally:
+            cv.close()
+    except Exception as e:
+        log.error("pdf2docx failed: %s", e)
+        raise HTTPException(422, "Could not convert this PDF (scanned PDFs need OCR first).")
+    return out, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"
+
+
+def pdf_to_jpg(dpi: int):
+    def work(workdir: Path, src: Path):
+        run(["pdftoppm", "-jpeg", "-r", str(dpi), "-l", str(MAX_PAGES), str(src), str(workdir / "page")])
+        images = sorted(workdir.glob("page-*.jpg"))
+        if not images:
+            raise HTTPException(422, "No pages could be rendered.")
+        out = workdir / "pages.zip"
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            for i, img in enumerate(images, 1):
+                z.write(img, f"page-{i}.jpg")
+        return out, "application/zip", "-pages.zip"
+    return work
+
+
+def compress(level: str):
+    def work(workdir: Path, src: Path):
+        out = workdir / "output.pdf"
+        run([
+            "gs", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.4", f"-dPDFSETTINGS=/{level}",
+            "-dNOPAUSE", "-dQUIET", "-dBATCH", f"-sOutputFile={out}", str(src),
+        ])
+        # Never return a bigger file than the original
+        if out.stat().st_size >= src.stat().st_size:
+            return src, PDF, "-compressed.pdf"
+        return out, PDF, "-compressed.pdf"
+    return work
+
+
+def protect(password: str):
+    def work(workdir: Path, src: Path):
+        import pikepdf
+        out = workdir / "output.pdf"
+        try:
+            with pikepdf.open(src) as pdf:
+                pdf.save(out, encryption=pikepdf.Encryption(user=password, owner=password, R=6))
+        except Exception as e:
+            log.error("pikepdf failed: %s", e)
+            raise HTTPException(422, "Could not protect this PDF (is it already encrypted?).")
+        return out, PDF, "-protected.pdf"
+    return work
+
+
+def ocr(lang: str):
+    def work(workdir: Path, src: Path):
+        out = workdir / "output.pdf"
+        run(["ocrmypdf", "--skip-text", "--optimize", "1", "-l", lang, str(src), str(out)])
+        return out, PDF, "-ocr.pdf"
+    return work
+
+
+# ---- Routes ----
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+OFFICE = {
+    "word-to-pdf": {".doc", ".docx", ".odt", ".rtf"},
+    "excel-to-pdf": {".xls", ".xlsx", ".ods", ".csv"},
+    "powerpoint-to-pdf": {".ppt", ".pptx", ".odp"},
+}
+
+
+def _office_route(exts):
+    def endpoint(file: UploadFile = File(...)):
+        return process(file, exts, office_to_pdf)
+    return endpoint
+
+
+for slug, exts in OFFICE.items():
+    app.add_api_route(f"/api/{slug}", _office_route(exts), methods=["POST"])
+
+
+@app.post("/api/pdf-to-word")
+def api_pdf_to_word(file: UploadFile = File(...)):
+    return process(file, {".pdf"}, pdf_to_word)
+
+
+@app.post("/api/pdf-to-jpg")
+def api_pdf_to_jpg(file: UploadFile = File(...), dpi: int = Form(150)):
+    if not 72 <= dpi <= 300:
+        raise HTTPException(400, "dpi must be between 72 and 300.")
+    return process(file, {".pdf"}, pdf_to_jpg(dpi))
+
+
+@app.post("/api/compress")
+def api_compress(file: UploadFile = File(...), level: str = Form("ebook")):
+    if level not in {"screen", "ebook", "printer"}:  # screen = smallest, printer = best quality
+        raise HTTPException(400, "level must be screen, ebook or printer.")
+    return process(file, {".pdf"}, compress(level))
+
+
+@app.post("/api/protect")
+def api_protect(file: UploadFile = File(...), password: str = Form(...)):
+    if not 4 <= len(password) <= 64:
+        raise HTTPException(400, "Password must be 4-64 characters.")
+    return process(file, {".pdf"}, protect(password))
+
+
+@app.post("/api/ocr")
+def api_ocr(file: UploadFile = File(...), lang: str = Form("eng")):
+    if not re.fullmatch(r"[a-z]{3}(\+[a-z]{3})*", lang):
+        raise HTTPException(400, "Invalid language code, e.g. eng or eng+hin.")
+    return process(file, {".pdf"}, ocr(lang))
