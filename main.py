@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -25,9 +26,13 @@ TIMEOUT = int(os.getenv("CONVERT_TIMEOUT", "120"))          # seconds per extern
 RATE = int(os.getenv("RATE_LIMIT_PER_MIN", "20"))           # requests per IP per minute
 MAX_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "2"))       # heavy jobs at once
 MAX_PAGES = int(os.getenv("MAX_IMAGE_PAGES", "100"))        # PDF -> JPG page cap
+WORD_TIMEOUT = int(os.getenv("WORD_ACCURATE_TIMEOUT", "60"))   # auto mode: seconds allowed for the full-layout converter
 MAX_WORD_PAGES = int(os.getenv("MAX_WORD_PAGES", "30"))     # PDF -> Word page cap (it is CPU heavy)
 ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
-TMP_TTL = 3600                                              # sweep leftovers older than 1 h
+HEAVY_RATE = int(os.getenv("HEAVY_RATE_PER_MIN", "6"))      # slow tools (Office, PDF to Word, OCR) per IP per minute
+TMP_TTL = int(os.getenv("TMP_TTL_SECONDS", "900"))          # delete leftover upload folders older than this (keep above CONVERT_TIMEOUT)
+SWEEP_EVERY = int(os.getenv("SWEEP_EVERY_SECONDS", "60"))   # how often the cleaner runs
+HEAVY_PATHS = ("/api/word-to-pdf", "/api/excel-to-pdf", "/api/powerpoint-to-pdf", "/api/pdf-to-word", "/api/ocr")
 
 jobs = threading.BoundedSemaphore(MAX_JOBS)
 
@@ -43,17 +48,31 @@ _hits = defaultdict(deque)
 
 
 @app.middleware("http")
-async def rate_limit(request: Request, call_next):
+async def limits(request: Request, call_next):
     if request.method == "POST":
+        # 1. Refuse oversized uploads before reading the body (multipart overhead gets 1 MB of slack)
+        try:
+            size = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            size = 0
+        if size > (MAX_MB + 1) * 1024 * 1024:
+            return JSONResponse({"detail": f"File too large (max {MAX_MB} MB)."}, status_code=413)
+        # 2. Per-IP rate limits: one for all tools, a stricter one for the slow tools
         fwd = request.headers.get("x-forwarded-for", "")
         ip = fwd.split(",")[0].strip() or (request.client.host if request.client else "?")
         now = time.time()
-        q = _hits[ip]
-        while q and now - q[0] > 60:
-            q.popleft()
-        if len(q) >= RATE:
-            return JSONResponse({"detail": "Too many requests. Please wait a minute."}, status_code=429)
-        q.append(now)
+        checks = [(ip, RATE)]
+        if request.url.path in HEAVY_PATHS:
+            checks.append((ip + "|heavy", HEAVY_RATE))
+        for key, limit in checks:
+            q = _hits[key]
+            while q and now - q[0] > 60:
+                q.popleft()
+            if len(q) >= limit:
+                return JSONResponse({"detail": "Too many requests. Please wait a minute."}, status_code=429,
+                                    headers={"Retry-After": "60"})
+        for key, _ in checks:
+            _hits[key].append(now)
     return await call_next(request)
 
 
@@ -63,21 +82,26 @@ app.add_middleware(
     allow_origins=ORIGINS,
     allow_methods=["POST", "GET"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition"],
+    expose_headers=["Content-Disposition", "X-Word-Mode"],
 )
 
 
 # ---- Housekeeping: remove stale temp folders if a request died mid-way ----
 def _sweeper():
+    """Delete upload folders left behind (crash, timeout, closed browser) and forget idle IPs."""
     while True:
-        time.sleep(600)
+        time.sleep(SWEEP_EVERY)
         cutoff = time.time() - TMP_TTL
         for d in Path(tempfile.gettempdir()).glob("pdfkit_*"):
             try:
                 if d.stat().st_mtime < cutoff:
                     shutil.rmtree(d, ignore_errors=True)
+                    log.info("removed leftover folder %s", d.name)
             except OSError:
                 pass
+        now = time.time()
+        for k in [k for k, q in list(_hits.items()) if not q or now - q[-1] > 60]:
+            _hits.pop(k, None)
 
 
 threading.Thread(target=_sweeper, daemon=True).start()
@@ -122,7 +146,7 @@ def process(up: UploadFile, exts: set, work):
             raise HTTPException(503, "Server is busy. Please try again shortly.")
         try:
             t0 = time.time()
-            out, media, suffix = work(workdir, src)
+            out, media, suffix, *extra = work(workdir, src)
             log.info("%s finished in %.1fs", getattr(work, "__name__", "job"), time.time() - t0)
         finally:
             jobs.release()
@@ -142,6 +166,7 @@ def process(up: UploadFile, exts: set, work):
         out,
         media_type=media,
         filename=f"{stem}{suffix}",
+        headers=extra[0] if extra else None,
         background=BackgroundTask(shutil.rmtree, workdir, True),
     )
 
@@ -217,6 +242,26 @@ def pdf_to_word_fast(workdir: Path, src: Path):
     if not out.exists():
         raise HTTPException(422, "Could not convert this PDF (scanned PDFs need OCR first).")
     return out, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"
+
+
+DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def pdf_to_word_auto(workdir: Path, src: Path):
+    """Try the full-layout converter with a time limit; if it is too slow, fall back to the fast one."""
+    out = workdir / "output.docx"
+    code = "import sys;from pdf2docx import Converter;c=Converter(sys.argv[1]);c.convert(sys.argv[2]);c.close()"
+    try:
+        subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(src), str(out)],
+                       capture_output=True, timeout=WORD_TIMEOUT, check=True)
+        if out.exists():
+            return out, DOCX, ".docx", {"X-Word-Mode": "full-layout"}
+    except subprocess.TimeoutExpired:
+        log.warning("full-layout conversion exceeded %ss, using the fast converter", WORD_TIMEOUT)
+    except Exception as e:
+        log.warning("full-layout conversion failed (%s), using the fast converter", e)
+    out_fast, media, suffix = pdf_to_word_fast(workdir, src)
+    return out_fast, media, suffix, {"X-Word-Mode": "fast-fallback"}
 
 
 def _preload():
@@ -305,10 +350,11 @@ for slug, exts in OFFICE.items():
 
 
 @app.post("/api/pdf-to-word")
-def api_pdf_to_word(file: UploadFile = File(...), mode: str = Form("fast")):
-    if mode not in {"fast", "accurate"}:
-        raise HTTPException(400, "mode must be fast or accurate.")
-    return process(file, {".pdf"}, pdf_to_word_fast if mode == "fast" else pdf_to_word_accurate)
+def api_pdf_to_word(file: UploadFile = File(...), mode: str = Form("auto")):
+    works = {"auto": pdf_to_word_auto, "fast": pdf_to_word_fast, "accurate": pdf_to_word_accurate}
+    if mode not in works:
+        raise HTTPException(400, "mode must be auto, fast or accurate.")
+    return process(file, {".pdf"}, works[mode])
 
 
 @app.post("/api/pdf-to-jpg")
