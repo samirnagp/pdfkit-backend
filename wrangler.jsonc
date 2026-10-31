@@ -1,0 +1,19 @@
+{
+  "name": "pdfkit-api",
+  "main": "src/index.js",
+  "compatibility_date": "2025-05-01",
+  "containers": [
+    {
+      "class_name": "PdfKitContainer",
+      "image": "./Dockerfile",
+      "max_instances": 2,
+      // LibreOffice needs memory. Check the current instance types in the
+      // Cloudflare Containers docs and use one with at least 2 GiB RAM.
+      "instance_type": "standard-2"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "class_name": "PdfKitContainer", "name": "PDFKIT" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PdfKitContainer"] }]
+}

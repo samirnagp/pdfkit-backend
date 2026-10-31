@@ -1,0 +1,18 @@
+services:
+  pdfkit-api:
+    build: .
+    image: pdfkit-api:latest
+    container_name: pdfkit-api
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    restart: unless-stopped
+    mem_limit: 2g          # LibreOffice needs memory
+    cpus: 2
+    tmpfs:
+      - /tmp:size=1g       # uploads live in RAM and vanish on restart
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

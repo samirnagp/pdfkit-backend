@@ -19,5 +19,9 @@ RUN pip install -r requirements.txt
 COPY main.py .
 
 USER app
+# Pre-build the LibreOffice profile into the image so containers start converting quickly
+RUN soffice -env:UserInstallation=file:///home/app/lo_profile --headless --norestore --terminate_after_init >/dev/null 2>&1 || true
 EXPOSE 8000
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD python -c "import os,urllib.request;urllib.request.urlopen('http://localhost:%s/health'%os.getenv('PORT','8000'))" || exit 1
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --workers 1"]

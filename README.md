@@ -1,3 +1,13 @@
+---
+title: PDFKit API
+emoji: 📄
+colorFrom: yellow
+colorTo: red
+sdk: docker
+app_port: 8000
+pinned: false
+---
+
 # PDFKit backend
 
 FastAPI service that powers the tools a browser can't do alone.
@@ -7,10 +17,11 @@ FastAPI service that powers the tools a browser can't do alone.
 | POST /api/word-to-pdf | doc, docx, odt, rtf | – | PDF |
 | POST /api/excel-to-pdf | xls, xlsx, ods, csv | – | PDF |
 | POST /api/powerpoint-to-pdf | ppt, pptx, odp | – | PDF |
-| POST /api/pdf-to-word | pdf | – | DOCX |
+| POST /api/pdf-to-word | pdf | mode: auto (default), fast, accurate or images | DOCX; never empty: falls back to page pictures for scanned PDFs |
 | POST /api/pdf-to-jpg | pdf | dpi (72-300, default 150) | ZIP of JPGs |
 | POST /api/compress | pdf | level: screen / ebook / printer | PDF |
 | POST /api/protect | pdf | password (4-64 chars) | PDF |
+| POST /api/unlock | pdf | password (empty if the file has no open password) | PDF without password or restrictions |
 | POST /api/ocr | pdf | lang (eng, hin, eng+hin) | searchable PDF |
 | GET /health | – | – | {"status":"ok"} |
 
@@ -21,9 +32,15 @@ Every upload goes to a private temp folder and is deleted right after the respon
 |---|---|---|
 | ALLOWED_ORIGINS | * | Comma-separated frontend URLs. **Set this in production**, e.g. `https://pdfkit.netlify.app` |
 | MAX_UPLOAD_MB | 25 | Upload size limit |
-| CONVERT_TIMEOUT | 120 | Seconds before a conversion is aborted |
+| CONVERT_TIMEOUT | 300 | Seconds before a conversion is aborted |
 | RATE_LIMIT_PER_MIN | 20 | POST requests per IP per minute |
-| MAX_CONCURRENT_JOBS | 2 | Heavy jobs at once (raise with more CPU/RAM) |
+| MAX_CONCURRENT_JOBS | 2 | Quick jobs at once (raise with more CPU/RAM) |
+| MAX_HEAVY_JOBS | 1 | Slow jobs at once (Office, PDF to Word, OCR). They have their own lane, so quick tools never wait behind them |
+| QUEUE_WAIT_SECONDS | 120 | How long a request waits for a free slot before it answers "busy" |
+| API_KEY | (empty) | If set, every POST must send header `X-API-Key` with this value. Not a secret (it sits in the website's code), but blocks casual misuse |
+| HEAVY_RATE_PER_MIN | 6 | Stricter per-IP limit for Office, PDF to Word and OCR |
+| TMP_TTL_SECONDS | 900 | Leftover upload folders older than this are deleted (keep above CONVERT_TIMEOUT) |
+| SWEEP_EVERY_SECONDS | 60 | How often the cleaner runs |
 
 ## 1. Run locally
 Requires Docker. Run these inside this folder:
