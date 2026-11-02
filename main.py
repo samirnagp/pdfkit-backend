@@ -386,7 +386,12 @@ def ocr(lang: str):
 @app.get("/health")
 def health():
     # "tools" lists the API routes this deployment really has, so you can see at a glance which version is live
-    return {"status": "ok", "tools": sorted({r.path for r in app.routes if getattr(r, "path", "").startswith("/api/")})}
+    return {
+        "status": "ok",
+        "tools": sorted({r.path for r in app.routes if getattr(r, "path", "").startswith("/api/")}),
+        # how many conversions are running right now (a heavy job count at its maximum means new slow jobs must wait)
+        "running": {"heavy": f"{MAX_HEAVY - heavy_jobs._value}/{MAX_HEAVY}", "quick": f"{MAX_JOBS - jobs._value}/{MAX_JOBS}"},
+    }
 
 
 OFFICE = {
