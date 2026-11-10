@@ -1,5 +1,6 @@
 """PDFKit backend: server-side conversions (Office <-> PDF, OCR, compress, protect)."""
 import hmac
+import json
 import logging
 import os
 import re
@@ -29,14 +30,16 @@ MAX_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "2"))       # quick jobs at once
 MAX_HEAVY = int(os.getenv("MAX_HEAVY_JOBS", "1"))           # slow jobs at once (Office, PDF to Word, OCR)
 QUEUE_WAIT = int(os.getenv("QUEUE_WAIT_SECONDS", "120"))    # how long a request may wait for a free slot before "busy"
 MAX_PAGES = int(os.getenv("MAX_IMAGE_PAGES", "100"))        # PDF -> JPG page cap
-WORD_TIMEOUT = int(os.getenv("WORD_ACCURATE_TIMEOUT", "60"))   # auto mode: seconds allowed for the full-layout converter
+WORD_TIMEOUT = int(os.getenv("WORD_ACCURATE_TIMEOUT", "60"))   # auto mode: most seconds the full-layout converter may take
+WORD_SKIP_MIN = int(os.getenv("WORD_SKIP_MINUTES", "30"))      # after a time-out, auto mode skips full layout for this long (slow server)
 MAX_WORD_PAGES = int(os.getenv("MAX_WORD_PAGES", "30"))     # PDF -> Word page cap (it is CPU heavy)
+MAX_EXCEL_PAGES = int(os.getenv("MAX_EXCEL_PAGES", "50"))   # PDF -> Excel page cap
 API_KEY = os.getenv("API_KEY", "")                          # optional: browsers must send it in the X-API-Key header
 ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
 HEAVY_RATE = int(os.getenv("HEAVY_RATE_PER_MIN", "6"))      # slow tools (Office, PDF to Word, OCR) per IP per minute
 TMP_TTL = int(os.getenv("TMP_TTL_SECONDS", "900"))          # delete leftover upload folders older than this (keep above CONVERT_TIMEOUT)
 SWEEP_EVERY = int(os.getenv("SWEEP_EVERY_SECONDS", "60"))   # how often the cleaner runs
-HEAVY_PATHS = ("/api/word-to-pdf", "/api/excel-to-pdf", "/api/powerpoint-to-pdf", "/api/pdf-to-word", "/api/ocr")
+HEAVY_PATHS = ("/api/word-to-pdf", "/api/excel-to-pdf", "/api/powerpoint-to-pdf", "/api/pdf-to-word", "/api/ocr", "/api/pdf-to-excel")
 
 jobs = threading.BoundedSemaphore(MAX_JOBS)
 heavy_jobs = threading.BoundedSemaphore(MAX_HEAVY)   # separate lane so a slow OCR never blocks quick tools
@@ -93,7 +96,7 @@ app.add_middleware(
     allow_origins=ORIGINS,
     allow_methods=["POST", "GET"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition", "X-Word-Mode"],
+    expose_headers=["Content-Disposition", "X-Word-Mode", "X-Excel-Mode", "X-Repair-Method"],
 )
 
 
@@ -129,7 +132,7 @@ def run(cmd):
         raise HTTPException(422, "Could not process this file. It may be corrupt or protected.")
 
 
-def save_upload(up: UploadFile, workdir: Path, exts: set) -> Path:
+def save_upload(up: UploadFile, workdir: Path, exts: set, lenient: bool = False) -> Path:
     ext = Path(up.filename or "").suffix.lower()
     if ext not in exts:
         raise HTTPException(415, f"Unsupported file type. Allowed: {', '.join(sorted(exts))}")
@@ -143,16 +146,16 @@ def save_upload(up: UploadFile, workdir: Path, exts: set) -> Path:
             f.write(chunk)
     if ext == ".pdf":
         with open(dest, "rb") as f:
-            if b"%PDF" not in f.read(1024):
+            if not lenient and b"%PDF" not in f.read(1024):
                 raise HTTPException(400, "This does not look like a valid PDF.")
     return dest
 
 
-def process(up: UploadFile, exts: set, work, heavy: bool = False):
+def process(up: UploadFile, exts: set, work, heavy: bool = False, lenient: bool = False):
     """Save upload -> run work(workdir, src) -> stream result -> delete temp files."""
     workdir = Path(tempfile.mkdtemp(prefix="pdfkit_"))
     try:
-        src = save_upload(up, workdir, exts)
+        src = save_upload(up, workdir, exts, lenient)
         lane = heavy_jobs if heavy else jobs
         if not lane.acquire(timeout=QUEUE_WAIT):
             raise HTTPException(503, "The server is busy converting other files. Please wait a minute and try again.")
@@ -294,19 +297,30 @@ def pdf_to_word_images(workdir: Path, src: Path):
     return out, DOCX, ".docx"
 
 
+_full_slow_until = 0.0
+
+
 def pdf_to_word_auto(workdir: Path, src: Path):
-    """Full layout (time limited) -> fast converter -> page pictures. Never returns an empty document."""
+    """Full layout (time limited) -> fast converter -> page pictures. Never returns an empty document.
+    If the full-layout converter times out, it is skipped for a while so the next files are not slowed down too."""
+    global _full_slow_until
     out = workdir / "output.docx"
-    try:
-        subprocess.run([sys.executable, "-W", "ignore", "-c", WORD_SCRIPT, str(src), str(out)],
-                       capture_output=True, timeout=WORD_TIMEOUT, check=True)
-        if out.exists() and _docx_has_content(out):
-            return out, DOCX, ".docx", {"X-Word-Mode": "full-layout"}
-        log.warning("full-layout conversion produced an empty document")
-    except subprocess.TimeoutExpired:
-        log.warning("full-layout conversion exceeded %ss, using the fast converter", WORD_TIMEOUT)
-    except Exception as e:
-        log.warning("full-layout conversion failed (%s), using the fast converter", e)
+    if time.time() >= _full_slow_until:
+        n = _page_count(src) or 1
+        budget = min(WORD_TIMEOUT, max(20, 10 * n))          # about 10 s per page, at least 20 s
+        try:
+            subprocess.run([sys.executable, "-W", "ignore", "-c", WORD_SCRIPT, str(src), str(out)],
+                           capture_output=True, timeout=budget, check=True)
+            if out.exists() and _docx_has_content(out):
+                return out, DOCX, ".docx", {"X-Word-Mode": "full-layout"}
+            log.warning("full-layout conversion produced an empty document")
+        except subprocess.TimeoutExpired:
+            _full_slow_until = time.time() + WORD_SKIP_MIN * 60
+            log.warning("full-layout conversion exceeded %ss; skipping it for %s minutes", budget, WORD_SKIP_MIN)
+        except Exception as e:
+            log.warning("full-layout conversion failed (%s), using the fast converter", e)
+    else:
+        log.info("skipping full-layout conversion (the server was too slow recently)")
     try:
         out_fast, media, suffix = pdf_to_word_fast(workdir, src)
         return out_fast, media, suffix, {"X-Word-Mode": "fast-fallback"}
@@ -314,6 +328,62 @@ def pdf_to_word_auto(workdir: Path, src: Path):
         log.warning("fast conversion gave nothing (%s), using page pictures", e.detail)
     out_img, media, suffix = pdf_to_word_images(workdir, src)
     return out_img, media, suffix, {"X-Word-Mode": "images-fallback"}
+
+
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def pdf_to_excel(workdir: Path, src: Path):
+    """Tables (or, failing that, text columns) from a PDF into an .xlsx file. Runs in its own process."""
+    out = workdir / "output.xlsx"
+    try:
+        r = subprocess.run([sys.executable, str(Path(__file__).with_name("worker.py")), "excel", str(src), str(out), str(MAX_EXCEL_PAGES)],
+                           capture_output=True, text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "Conversion timed out. Try a smaller file.")
+    if r.returncode == 2:
+        raise HTTPException(422, "No tables or text were found. This looks like a scanned PDF: run OCR PDF first.")
+    if r.returncode != 0 or not out.exists():
+        log.error("excel worker failed: %s", (r.stderr or "")[-500:])
+        raise HTTPException(422, "Could not read this PDF. It may be damaged or password-protected.")
+    try:
+        mode = json.loads(r.stdout.strip().splitlines()[-1]).get("mode", "tables")
+    except Exception:
+        mode = "tables"
+    return out, XLSX, ".xlsx", {"X-Excel-Mode": mode}
+
+
+def repair_pdf(workdir: Path, src: Path):
+    """Rebuild a damaged PDF: first with qpdf (through pikepdf), then, if that fails, by re-printing it with Ghostscript."""
+    import pikepdf
+    out = workdir / "output.pdf"
+    method = None
+    try:
+        with pikepdf.open(src) as pdf:               # pikepdf repairs broken cross-reference tables while opening
+            if len(pdf.pages) > 0:
+                pdf.save(out)
+                method = "rebuilt"
+    except pikepdf.PasswordError:
+        raise HTTPException(400, "This PDF is password-protected. Unlock it first, then repair it.")
+    except Exception as e:
+        log.info("qpdf repair failed (%s), trying Ghostscript", e)
+    if not method:
+        try:
+            run(["gs", "-o", str(out), "-sDEVICE=pdfwrite", "-dPDFSETTINGS=/default", "-dQUIET", str(src)])
+            method = "reprinted"
+        except Exception as e:                       # includes Ghostscript not being installed
+            log.info("Ghostscript repair failed: %s", e)
+            method = None
+    ok = False
+    if method and out.exists():
+        try:
+            with pikepdf.open(out) as chk:
+                ok = len(chk.pages) > 0
+        except Exception:
+            ok = False
+    if not ok:
+        raise HTTPException(422, "This PDF is too damaged to repair. If you have another copy or the original file, use that instead.")
+    return out, PDF, "-repaired.pdf", {"X-Repair-Method": method}
 
 
 def pdf_to_jpg(dpi: int):
@@ -445,6 +515,16 @@ def api_unlock(file: UploadFile = File(...), password: str = Form("")):
     if len(password) > 128:
         raise HTTPException(400, "Password is too long.")
     return process(file, {".pdf"}, unlock(password))
+
+
+@app.post("/api/pdf-to-excel")
+def api_pdf_to_excel(file: UploadFile = File(...)):
+    return process(file, {".pdf"}, pdf_to_excel, heavy=True)
+
+
+@app.post("/api/repair")
+def api_repair(file: UploadFile = File(...)):
+    return process(file, {".pdf"}, repair_pdf, lenient=True)
 
 
 @app.post("/api/ocr")

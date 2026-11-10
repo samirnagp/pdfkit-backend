@@ -22,6 +22,8 @@ FastAPI service that powers the tools a browser can't do alone.
 | POST /api/compress | pdf | level: screen / ebook / printer | PDF |
 | POST /api/protect | pdf | password (4-64 chars) | PDF |
 | POST /api/unlock | pdf | password (empty if the file has no open password) | PDF without password or restrictions |
+| POST /api/pdf-to-excel | pdf | – | XLSX (one sheet per table; falls back to text columns; header `X-Excel-Mode`) |
+| POST /api/repair | pdf (a damaged header is accepted) | – | Repaired PDF (header `X-Repair-Method`: rebuilt or reprinted) |
 | POST /api/ocr | pdf | lang (eng, hin, eng+hin) | searchable PDF |
 | GET /health | – | – | {"status":"ok"} |
 
@@ -36,6 +38,9 @@ Every upload goes to a private temp folder and is deleted right after the respon
 | RATE_LIMIT_PER_MIN | 20 | POST requests per IP per minute |
 | MAX_CONCURRENT_JOBS | 2 | Quick jobs at once (raise with more CPU/RAM) |
 | MAX_HEAVY_JOBS | 1 | Slow jobs at once (Office, PDF to Word, OCR). They have their own lane, so quick tools never wait behind them |
+| MAX_EXCEL_PAGES | 50 | PDF to Excel reads at most this many pages |
+| WORD_ACCURATE_TIMEOUT | 60 | PDF to Word Auto: most seconds the full-layout converter may take (about 10 s per page, at least 20 s) |
+| WORD_SKIP_MINUTES | 30 | After a time-out, Auto skips the full-layout converter this long, so later files are fast |
 | QUEUE_WAIT_SECONDS | 120 | How long a request waits for a free slot before it answers "busy" |
 | API_KEY | (empty) | If set, every POST must send header `X-API-Key` with this value. Not a secret (it sits in the website's code), but blocks casual misuse |
 | HEAVY_RATE_PER_MIN | 6 | Stricter per-IP limit for Office, PDF to Word and OCR |

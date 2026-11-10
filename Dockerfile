@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 
-ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 HOME=/home/app
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_ROOT_USER_ACTION=ignore PIP_DISABLE_PIP_VERSION_CHECK=1 HOME=/home/app
 
 # LibreOffice (Office -> PDF), Poppler (PDF -> JPG), Ghostscript (compress),
 # Tesseract + qpdf (OCR). Add more OCR languages: tesseract-ocr-<lang>
@@ -16,7 +16,7 @@ RUN useradd -m -d /home/app app
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
-COPY main.py .
+COPY main.py worker.py ./
 
 USER app
 # Pre-build the LibreOffice profile into the image so containers start converting quickly
