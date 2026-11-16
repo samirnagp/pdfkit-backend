@@ -5,7 +5,7 @@ export class PdfKitContainer extends Container {
   sleepAfter = "10m";   // stop the container when idle (saves cost)
   envVars = {
     // EDIT THIS: your website origin(s), comma separated, no paths, no trailing slash
-    ALLOWED_ORIGINS: "https://samirnagp.github.io",
+    ALLOWED_ORIGINS: "https://easypdf.website,https://www.easypdf.website,https://easypdf.co.in,https://www.easypdf.co.in",
     MAX_UPLOAD_MB: "25",
   };
 }

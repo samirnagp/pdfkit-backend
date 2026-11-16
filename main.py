@@ -13,6 +13,7 @@ import time
 import zipfile
 from collections import defaultdict, deque
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,7 +36,23 @@ WORD_SKIP_MIN = int(os.getenv("WORD_SKIP_MINUTES", "30"))      # after a time-ou
 MAX_WORD_PAGES = int(os.getenv("MAX_WORD_PAGES", "30"))     # PDF -> Word page cap (it is CPU heavy)
 MAX_EXCEL_PAGES = int(os.getenv("MAX_EXCEL_PAGES", "50"))   # PDF -> Excel page cap
 API_KEY = os.getenv("API_KEY", "")                          # optional: browsers must send it in the X-API-Key header
-ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+def _parse_origins(raw: str) -> list[str]:
+    """Parse browser origins (scheme + host + optional port; never URL paths)."""
+    values = [item.strip() for item in raw.split(",") if item.strip()]
+    if not values or values == ["*"]:
+        return ["*"]
+    if "*" in values:
+        raise ValueError("ALLOWED_ORIGINS cannot combine * with explicit origins.")
+    parsed = []
+    for value in values:
+        parts = urlsplit(value)
+        if parts.scheme not in {"http", "https"} or not parts.netloc or parts.path not in {"", "/"} or parts.query or parts.fragment:
+            raise ValueError(f"Invalid ALLOWED_ORIGINS entry {value!r}; use an origin such as https://example.com without a path.")
+        parsed.append(f"{parts.scheme.lower()}://{parts.netloc.lower()}")
+    return list(dict.fromkeys(parsed))
+
+
+ORIGINS = _parse_origins(os.getenv("ALLOWED_ORIGINS", "http://localhost:8080"))
 HEAVY_RATE = int(os.getenv("HEAVY_RATE_PER_MIN", "6"))      # slow tools (Office, PDF to Word, OCR) per IP per minute
 TMP_TTL = int(os.getenv("TMP_TTL_SECONDS", "900"))          # delete leftover upload folders older than this (keep above CONVERT_TIMEOUT)
 SWEEP_EVERY = int(os.getenv("SWEEP_EVERY_SECONDS", "60"))   # how often the cleaner runs
@@ -53,6 +70,15 @@ app = FastAPI(title="PDFKit API", docs_url="/docs")
 
 # ---- Simple in-memory per-IP rate limit ----
 _hits = defaultdict(deque)
+_hits_lock = threading.Lock()
+
+
+def _error_response(request: Request, content: dict, status_code: int, headers: dict | None = None):
+    response = JSONResponse(content, status_code=status_code, headers=headers)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 
 @app.middleware("http")
@@ -64,30 +90,37 @@ async def limits(request: Request, call_next):
         except ValueError:
             size = 0
         if size > (MAX_MB + 1) * 1024 * 1024:
-            return JSONResponse({"detail": f"File too large (max {MAX_MB} MB)."}, status_code=413)
+            return _error_response(request, {"detail": f"File too large (max {MAX_MB} MB)."}, 413)
         # 2. Only allowed websites may use the API from a browser, and the key must match when one is set
         origin = request.headers.get("origin")
         if origin and ORIGINS != ["*"] and origin not in ORIGINS:
-            return JSONResponse({"detail": "This website is not allowed to use the API."}, status_code=403)
+            return _error_response(request, {"detail": "This website is not allowed to use the API."}, 403)
         if API_KEY and not hmac.compare_digest(request.headers.get("x-api-key", ""), API_KEY):
-            return JSONResponse({"detail": "Missing or invalid API key."}, status_code=401)
+            return _error_response(request, {"detail": "Missing or invalid API key."}, 401)
         # 3. Per-IP rate limits: one for all tools, a stricter one for the slow tools
-        fwd = request.headers.get("x-forwarded-for", "")
-        ip = fwd.split(",")[0].strip() or (request.client.host if request.client else "?")
+        # Uvicorn's ProxyHeadersMiddleware (enabled in Docker CMD) rewrites
+        # request.client only for configured trusted proxies. Never trust XFF
+        # directly here: clients can forge that header.
+        ip = request.client.host if request.client else "unknown"
         now = time.time()
         checks = [(ip, RATE)]
         if request.url.path in HEAVY_PATHS:
             checks.append((ip + "|heavy", HEAVY_RATE))
-        for key, limit in checks:
-            q = _hits[key]
-            while q and now - q[0] > 60:
-                q.popleft()
-            if len(q) >= limit:
-                return JSONResponse({"detail": "Too many requests. Please wait a minute."}, status_code=429,
-                                    headers={"Retry-After": "60"})
-        for key, _ in checks:
-            _hits[key].append(now)
-    return await call_next(request)
+        with _hits_lock:
+            for key, limit in checks:
+                q = _hits[key]
+                while q and now - q[0] > 60:
+                    q.popleft()
+                if len(q) >= limit:
+                    return _error_response(request, {"detail": "Too many requests. Please wait a minute."}, 429,
+                                           headers={"Retry-After": "60"})
+            for key, _ in checks:
+                _hits[key].append(now)
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 
 # Added last = outermost, so every response (even 429) carries CORS headers
@@ -114,8 +147,9 @@ def _sweeper():
             except OSError:
                 pass
         now = time.time()
-        for k in [k for k, q in list(_hits.items()) if not q or now - q[-1] > 60]:
-            _hits.pop(k, None)
+        with _hits_lock:
+            for k in [k for k, q in list(_hits.items()) if not q or now - q[-1] > 60]:
+                _hits.pop(k, None)
 
 
 threading.Thread(target=_sweeper, daemon=True).start()
@@ -177,11 +211,14 @@ def process(up: UploadFile, exts: set, work, heavy: bool = False, lenient: bool 
         shutil.rmtree(workdir, ignore_errors=True)
         raise
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(up.filename or "file").stem)[:60] or "file"
+    response_headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    if extra:
+        response_headers.update(extra[0])
     return FileResponse(
         out,
         media_type=media,
         filename=f"{stem}{suffix}",
-        headers=extra[0] if extra else None,
+        headers=response_headers,
         background=BackgroundTask(shutil.rmtree, workdir, True),
     )
 
@@ -343,7 +380,7 @@ def pdf_to_excel(workdir: Path, src: Path):
         raise HTTPException(504, "Conversion timed out. Try a smaller file.")
     if r.returncode == 2:
         raise HTTPException(422, "No tables or text were found. This looks like a scanned PDF: run OCR PDF first.")
-    if r.returncode != 0 or not out.exists():
+    if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
         log.error("excel worker failed: %s", (r.stderr or "")[-500:])
         raise HTTPException(422, "Could not read this PDF. It may be damaged or password-protected.")
     try:
@@ -407,6 +444,8 @@ def compress(level: str):
             "gs", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.4", f"-dPDFSETTINGS=/{level}",
             "-dNOPAUSE", "-dQUIET", "-dBATCH", f"-sOutputFile={out}", str(src),
         ])
+        if not out.exists() or out.stat().st_size == 0:
+            raise HTTPException(422, "Compression did not produce a valid output file.")
         # Never return a bigger file than the original
         if out.stat().st_size >= src.stat().st_size:
             return src, PDF, "-compressed.pdf"

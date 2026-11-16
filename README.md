@@ -1,118 +1,95 @@
----
-title: PDFKit API
-emoji: 📄
-colorFrom: yellow
-colorTo: red
-sdk: docker
-app_port: 8000
-pinned: false
----
+# EasyPDF / PDFKit backend
 
-# PDFKit backend
+FastAPI service for the existing EasyPDF frontend. This corrected package preserves the existing API route paths, HTTP methods, multipart field names, form parameters, and response types. It is intended for the existing Docker deployment on Render; no frontend route or API rename is required.
 
-FastAPI service that powers the tools a browser can't do alone.
+## API contract (preserved)
 
-| Endpoint | Input | Extra fields | Output |
-|---|---|---|---|
-| POST /api/word-to-pdf | doc, docx, odt, rtf | – | PDF |
-| POST /api/excel-to-pdf | xls, xlsx, ods, csv | – | PDF |
-| POST /api/powerpoint-to-pdf | ppt, pptx, odp | – | PDF |
-| POST /api/pdf-to-word | pdf | mode: auto (default), fast, accurate or images | DOCX; never empty: falls back to page pictures for scanned PDFs |
-| POST /api/pdf-to-jpg | pdf | dpi (72-300, default 150) | ZIP of JPGs |
-| POST /api/compress | pdf | level: screen / ebook / printer | PDF |
-| POST /api/protect | pdf | password (4-64 chars) | PDF |
-| POST /api/unlock | pdf | password (empty if the file has no open password) | PDF without password or restrictions |
-| POST /api/pdf-to-excel | pdf | – | XLSX (one sheet per table; falls back to text columns; header `X-Excel-Mode`) |
-| POST /api/repair | pdf (a damaged header is accepted) | – | Repaired PDF (header `X-Repair-Method`: rebuilt or reprinted) |
-| POST /api/ocr | pdf | lang (eng, hin, eng+hin) | searchable PDF |
-| GET /health | – | – | {"status":"ok"} |
+| Method | Endpoint | Upload field | Additional form fields | Result |
+|---|---|---|---|---|
+| GET | `/health` | — | — | Health + installed API route list + active job counts |
+| POST | `/api/word-to-pdf` | `file` | — | PDF |
+| POST | `/api/excel-to-pdf` | `file` | — | PDF |
+| POST | `/api/powerpoint-to-pdf` | `file` | — | PDF |
+| POST | `/api/pdf-to-word` | `file` | `mode=auto\|fast\|accurate\|images` | DOCX |
+| POST | `/api/pdf-to-jpg` | `file` | `dpi=72..300` | ZIP of JPG pages |
+| POST | `/api/compress` | `file` | `level=screen\|ebook\|printer` | PDF |
+| POST | `/api/protect` | `file` | `password` (4–64 chars) | Password-protected PDF |
+| POST | `/api/unlock` | `file` | `password` | Unlocked PDF (requires the correct password where applicable) |
+| POST | `/api/pdf-to-excel` | `file` | — | XLSX |
+| POST | `/api/repair` | `file` | — | Repaired PDF |
+| POST | `/api/ocr` | `file` | `lang` (e.g. `eng`, `hin`, `eng+hin`) | Searchable PDF |
 
-Every upload goes to a private temp folder and is deleted right after the response is sent.
+The route inventory is also exposed by `GET /health` and `/openapi.json`. All uploads continue to use `multipart/form-data` and the field name `file`.
 
-## Environment variables
-| Name | Default | Purpose |
-|---|---|---|
-| ALLOWED_ORIGINS | * | Comma-separated frontend URLs. **Set this in production**, e.g. `https://pdfkit.netlify.app` |
-| MAX_UPLOAD_MB | 25 | Upload size limit |
-| CONVERT_TIMEOUT | 300 | Seconds before a conversion is aborted |
-| RATE_LIMIT_PER_MIN | 20 | POST requests per IP per minute |
-| MAX_CONCURRENT_JOBS | 2 | Quick jobs at once (raise with more CPU/RAM) |
-| MAX_HEAVY_JOBS | 1 | Slow jobs at once (Office, PDF to Word, OCR). They have their own lane, so quick tools never wait behind them |
-| MAX_EXCEL_PAGES | 50 | PDF to Excel reads at most this many pages |
-| WORD_ACCURATE_TIMEOUT | 60 | PDF to Word Auto: most seconds the full-layout converter may take (about 10 s per page, at least 20 s) |
-| WORD_SKIP_MINUTES | 30 | After a time-out, Auto skips the full-layout converter this long, so later files are fast |
-| QUEUE_WAIT_SECONDS | 120 | How long a request waits for a free slot before it answers "busy" |
-| API_KEY | (empty) | If set, every POST must send header `X-API-Key` with this value. Not a secret (it sits in the website's code), but blocks casual misuse |
-| HEAVY_RATE_PER_MIN | 6 | Stricter per-IP limit for Office, PDF to Word and OCR |
-| TMP_TTL_SECONDS | 900 | Leftover upload folders older than this are deleted (keep above CONVERT_TIMEOUT) |
-| SWEEP_EVERY_SECONDS | 60 | How often the cleaner runs |
+## Corrections in this package
 
-## 1. Run locally
-Requires Docker. Run these inside this folder:
+- CORS entries are normalized as browser origins and invalid path-bearing values are rejected. Do not put `/repo/` or any other URL path in `ALLOWED_ORIGINS`.
+- `.env` and local secrets are excluded from the deployment archive and Docker build context. Configure production values in Render's Environment page.
+- The middleware no longer trusts a client-supplied `X-Forwarded-For` value directly. Uvicorn's proxy middleware only accepts forwarded headers from `TRUSTED_PROXY_IPS`; set that to the actual trusted ingress proxy range/configuration for your hosting platform.
+- Rate-limit bookkeeping is protected against concurrent in-process updates and stale client entries are cleaned up.
+- API responses include `Cache-Control: no-store`; responses also include `X-Content-Type-Options: nosniff`.
+- Compression and PDF-to-Excel verify that the generated output exists and is non-empty before returning it.
+- Exact Python dependency versions are pinned in `requirements.txt` to make rebuilds more reproducible. Upgrade deliberately and run the tests/build before deployment.
+- Automated API contract, CORS, validation, upload-limit, and rate-limit tests are included in `tests/` and wired into CI.
 
-    docker build -t pdfkit-api .
-    docker run --rm -p 8000:8000 pdfkit-api
+## Render deployment
 
-Test it:
+1. Upload/push this folder to the backend GitHub repository (keep the repository's existing branch and service settings unless you intentionally change them).
+2. In Render, open the existing backend Web Service. Confirm **Runtime = Docker** and the Dockerfile path is `./Dockerfile`.
+3. Set the Health Check Path to `/health`.
+4. In Render → Environment, add/update at least:
 
-    curl http://localhost:8000/health
-    curl -F "file=@report.docx" http://localhost:8000/api/word-to-pdf -o report.pdf
-    curl -F "file=@a.pdf" -F "password=secret1" http://localhost:8000/api/protect -o locked.pdf
+   ```env
+   ALLOWED_ORIGINS=https://easypdf.website,https://www.easypdf.website,https://easypdf.co.in,https://www.easypdf.co.in
+   MAX_UPLOAD_MB=25
+   CONVERT_TIMEOUT=300
+   RATE_LIMIT_PER_MIN=20
+   HEAVY_RATE_PER_MIN=6
+   MAX_CONCURRENT_JOBS=2
+   MAX_HEAVY_JOBS=1
+   ```
 
-Interactive docs: http://localhost:8000/docs
+   Remove any GitHub Pages entry containing a repository path. Add `https://samirnagp.github.io` only if you still serve a frontend from that exact origin. Do not include trailing paths or trailing slashes.
+5. `TRUSTED_PROXY_IPS` is deliberately not guessed. Configure it only from the current Render proxy/network documentation for your service. The Docker default trusts localhost only. Do not use `*` unless the app is reachable exclusively through a trusted ingress proxy and direct client access is impossible.
+6. Deploy. Check `https://api.easypdf.co.in/health` and `https://api.easypdf.co.in/docs`. Confirm the `tools` list includes all routes above.
+7. Test each conversion using non-sensitive sample documents. Do not test unlock/protect using real confidential files during rollout.
 
-## 2. Deploy (pick one)
-LibreOffice needs memory. Use **at least 1 GB RAM (2 GB recommended)**. Free 512 MB tiers will crash on Office files.
+**Resource note:** LibreOffice, Ghostscript, Poppler, and Tesseract are installed in the image. Use at least 1 GB RAM; 2 GB is recommended for Office conversion/OCR. A small/free instance may run out of memory on large documents.
 
-### Google Cloud Run (pay per use, scales to zero)
-1. Install the gcloud CLI, then `gcloud auth login` and `gcloud config set project YOUR_PROJECT`.
-2. Enable APIs: `gcloud services enable run.googleapis.com cloudbuild.googleapis.com`
-3. From this folder:
+## Local Docker test
 
-       gcloud run deploy pdfkit-api --source . --region asia-south1 \
-         --memory 2Gi --cpu 2 --concurrency 4 --timeout 300 \
-         --allow-unauthenticated \
-         --set-env-vars ALLOWED_ORIGINS=https://YOUR-SITE.netlify.app
+```bash
+cp .env.example .env
+# Edit ALLOWED_ORIGINS for your local frontend if needed.
+docker build -t pdfkit-api .
+docker run --rm --env-file .env -p 8000:8000 pdfkit-api
+curl http://localhost:8000/health
+curl -F 'file=@sample.docx' http://localhost:8000/api/word-to-pdf -o sample.pdf
+```
 
-4. Copy the printed service URL (https://pdfkit-api-xxxx.a.run.app).
+## Automated tests
 
-### Render
-1. Push this folder to a GitHub repo.
-2. Render dashboard: New, Web Service, connect the repo, Runtime: **Docker**.
-3. Choose an instance with 1 GB+ RAM (Starter or higher).
-4. Add the env var ALLOWED_ORIGINS, set Health Check Path to `/health`, then Deploy.
+The contract/security tests do not require LibreOffice, Ghostscript, Tesseract, or actual conversion binaries:
 
-### Railway
-1. New Project, Deploy from GitHub repo (the Dockerfile is detected automatically).
-2. Variables: add ALLOWED_ORIGINS.
-3. Settings, Networking, Generate Domain.
+```bash
+python -m pip install -r requirements-test.txt
+python -m pytest -q
+python -m py_compile main.py worker.py tests/*.py
+```
 
-## 3. Connect the frontend
-Important: a page hosted on claude.ai cannot call outside servers. Use the copy you deploy to Netlify / GitHub Pages / Vercel.
+The tests verify route preservation, OpenAPI presence, CORS preflight and rejection, file extension/PDF header validation, DPI/OCR parameter validation, request-size enforcement, response cache/security headers, and rate-limit behavior. They do **not** prove that real conversions work; run the Docker smoke tests with sample files before switching production traffic.
 
-Add this to the site's script and point API at your backend URL:
+## Rate limiting and multiple instances
 
-    const API = "https://YOUR-API-URL";
+The included per-IP rate limiter is in-memory and applies per process/container. It is useful as a basic guard for a single Render instance, but counters reset on restart and are not shared across multiple instances. For multi-instance deployments or stronger abuse controls, enable Cloudflare/WAF rate limiting or move counters to a shared Redis-backed limiter. CORS is a browser policy, not authentication; non-browser clients can call public endpoints directly. Do not put a private API secret in frontend JavaScript.
 
-    async function convert(endpoint, file, extra = {}) {
-      const fd = new FormData();
-      fd.append("file", file);
-      for (const [k, v] of Object.entries(extra)) fd.append(k, v);
-      const r = await fetch(`${API}/api/${endpoint}`, { method: "POST", body: fd });
-      if (!r.ok) {
-        const e = await r.json().catch(() => ({}));
-        throw new Error(e.detail || r.statusText);
-      }
-      return r.blob();   // use URL.createObjectURL(blob) for the download link
-    }
+## Files and secrets
 
-    // examples
-    // await convert("word-to-pdf", file);
-    // await convert("compress", file, { level: "ebook" });
-    // await convert("protect", file, { password: "secret1" });
+- `main.py` is the production FastAPI app.
+- `worker.py` is the PDF-to-Excel worker.
+- `main1.py`, `main2.py`, and `editor.js` from the original archive were excluded from the corrected deployment package because the Dockerfile never used them. They are not deleted from your original ZIP/repository; retain them separately if you need historical copies.
+- `.env.example` is safe to commit. `.env` is not included in this package. Never commit Render secrets or Cloudflare tunnel tokens.
 
-## Hardening checklist
-- Set ALLOWED_ORIGINS to your real domain only.
-- Keep MAX_UPLOAD_MB modest and let the platform's own request limit sit above it.
-- For heavy traffic, put Cloudflare in front and move the rate limit there.
-- Add a login or API key before offering it to the public if costs matter.
+## Important scope / verification note
+
+This package preserves the route contract and includes source-level fixes plus automated tests. The tests were run in the build environment. The Docker image and external conversion binaries were not run here, and no live Render deployment was changed. Validate a Docker build and sample-file conversions before replacing the running service.

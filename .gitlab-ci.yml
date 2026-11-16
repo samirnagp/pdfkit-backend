@@ -8,8 +8,11 @@ variables:
 check:
   stage: check
   image: python:3.12-slim
+  before_script:
+    - python -m pip install --no-cache-dir -r requirements-test.txt
   script:
-    - python -m py_compile main.py
+    - python -m py_compile main.py worker.py tests/*.py
+    - python -m pytest -q
   rules:
     - if: $CI_COMMIT_BRANCH
 
