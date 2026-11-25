@@ -10,6 +10,9 @@ os.environ.setdefault(
     "http://localhost:8080,https://easypdf.website,https://www.easypdf.website,https://easypdf.co.in,https://www.easypdf.co.in",
 )
 
+os.environ.setdefault("PUBLIC_DOCS", "1")      # tests read /openapi.json
+os.environ.setdefault("HEALTH_DETAILS", "1")  # tests read the tool list on /health
+
 import pytest
 from fastapi.testclient import TestClient
 
