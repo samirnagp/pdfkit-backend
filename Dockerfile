@@ -16,7 +16,7 @@ RUN useradd -m -d /home/app app
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
-COPY main.py worker.py ./
+COPY main.py worker.py upload_guard.py ./
 
 USER app
 # Pre-build the LibreOffice profile into the image so containers start converting quickly

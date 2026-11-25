@@ -20,6 +20,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 
+import upload_guard
+from upload_guard import GuardError, check_render_size, run_limited
+
 log = logging.getLogger("pdfkit")
 logging.basicConfig(level=logging.INFO)
 
@@ -35,6 +38,8 @@ WORD_TIMEOUT = int(os.getenv("WORD_ACCURATE_TIMEOUT", "60"))   # auto mode: most
 WORD_SKIP_MIN = int(os.getenv("WORD_SKIP_MINUTES", "30"))      # after a time-out, auto mode skips full layout for this long (slow server)
 MAX_WORD_PAGES = int(os.getenv("MAX_WORD_PAGES", "30"))     # PDF -> Word page cap (it is CPU heavy)
 MAX_EXCEL_PAGES = int(os.getenv("MAX_EXCEL_PAGES", "50"))   # PDF -> Excel page cap
+PROXY_SECRET = os.getenv("PROXY_SECRET", "")                 # shared with the Cloudflare Worker (see src/index.js)
+HEALTH_DETAILS = os.getenv("HEALTH_DETAILS", "0") == "1"      # show tool list and job counts on /health
 API_KEY = os.getenv("API_KEY", "")                          # optional: browsers must send it in the X-API-Key header
 def _parse_origins(raw: str) -> list[str]:
     """Parse browser origins (scheme + host + optional port; never URL paths)."""
@@ -66,7 +71,9 @@ heavy_jobs = threading.BoundedSemaphore(MAX_HEAVY)   # separate lane so a slow O
 LO_PROFILE = Path(os.getenv("LO_PROFILE") or Path.home() / "lo_profile")
 office_lock = threading.Lock()
 
-app = FastAPI(title="PDFKit API", docs_url="/docs")
+PUBLIC_DOCS = os.getenv("PUBLIC_DOCS", "0") == "1"
+app = FastAPI(title="PDFKit API", docs_url="/docs" if PUBLIC_DOCS else None,
+              redoc_url=None, openapi_url="/openapi.json" if PUBLIC_DOCS else None)
 
 # ---- Simple in-memory per-IP rate limit ----
 _hits = defaultdict(deque)
@@ -95,13 +102,17 @@ async def limits(request: Request, call_next):
         origin = request.headers.get("origin")
         if origin and ORIGINS != ["*"] and origin not in ORIGINS:
             return _error_response(request, {"detail": "This website is not allowed to use the API."}, 403)
-        if API_KEY and not hmac.compare_digest(request.headers.get("x-api-key", ""), API_KEY):
+        if API_KEY and not hmac.compare_digest(request.headers.get("x-api-key", "").encode("utf-8", "ignore"), API_KEY.encode()):
             return _error_response(request, {"detail": "Missing or invalid API key."}, 401)
         # 3. Per-IP rate limits: one for all tools, a stricter one for the slow tools
         # Uvicorn's ProxyHeadersMiddleware (enabled in Docker CMD) rewrites
         # request.client only for configured trusted proxies. Never trust XFF
         # directly here: clients can forge that header.
         ip = request.client.host if request.client else "unknown"
+        # Behind the Cloudflare Worker every request arrives from the same internal address, so the real visitor IP
+        # is taken from X-Client-IP, but only when the Worker proves it sent it with the shared secret.
+        if PROXY_SECRET and hmac.compare_digest(request.headers.get("x-proxy-secret", "").encode("utf-8", "ignore"), PROXY_SECRET.encode()):
+            ip = (request.headers.get("x-client-ip") or ip)[:64]
         now = time.time()
         checks = [(ip, RATE)]
         if request.url.path in HEAVY_PATHS:
@@ -158,7 +169,7 @@ threading.Thread(target=_sweeper, daemon=True).start()
 # ---- Helpers ----
 def run(cmd):
     try:
-        subprocess.run(cmd, capture_output=True, timeout=TIMEOUT, check=True)
+        run_limited(cmd, capture_output=True, timeout=TIMEOUT, check=True)
     except subprocess.TimeoutExpired:
         raise HTTPException(504, "Conversion timed out. Try a smaller file.")
     except subprocess.CalledProcessError as e:
@@ -178,10 +189,10 @@ def save_upload(up: UploadFile, workdir: Path, exts: set, lenient: bool = False)
             if size > MAX_MB * 1024 * 1024:
                 raise HTTPException(413, f"File too large (max {MAX_MB} MB).")
             f.write(chunk)
-    if ext == ".pdf":
-        with open(dest, "rb") as f:
-            if not lenient and b"%PDF" not in f.read(1024):
-                raise HTTPException(400, "This does not look like a valid PDF.")
+    try:
+        upload_guard.validate_upload(dest, ext, lenient)   # magic bytes, disguised programs, ZIP bombs
+    except GuardError as e:
+        raise HTTPException(e.status, e.message)
     return dest
 
 
@@ -244,7 +255,7 @@ def _warm_up():
     """Create the LibreOffice profile at start-up so the first real conversion is fast."""
     try:
         with office_lock:
-            subprocess.run(["soffice", f"-env:UserInstallation=file://{LO_PROFILE}", "--headless",
+            run_limited(["soffice", f"-env:UserInstallation=file://{LO_PROFILE}", "--headless",
                             "--norestore", "--terminate_after_init"], capture_output=True, timeout=120)
         log.info("LibreOffice warmed up")
     except Exception as e:
@@ -313,6 +324,10 @@ def pdf_to_word_images(workdir: Path, src: Path):
     """Last resort for scanned PDFs: every page becomes a picture inside a Word file (not editable text)."""
     from docx import Document
     from docx.shared import Inches, Mm
+    try:
+        check_render_size(src, 110, MAX_WORD_PAGES)
+    except GuardError as e:
+        raise HTTPException(e.status, e.message)
     run(["pdftoppm", "-jpeg", "-r", "110", "-l", str(MAX_WORD_PAGES), str(src), str(workdir / "pg")])
     imgs = sorted(workdir.glob("pg-*.jpg"))
     if not imgs:
@@ -346,7 +361,7 @@ def pdf_to_word_auto(workdir: Path, src: Path):
         n = _page_count(src) or 1
         budget = min(WORD_TIMEOUT, max(20, 10 * n))          # about 10 s per page, at least 20 s
         try:
-            subprocess.run([sys.executable, "-W", "ignore", "-c", WORD_SCRIPT, str(src), str(out)],
+            run_limited([sys.executable, "-W", "ignore", "-c", WORD_SCRIPT, str(src), str(out)],
                            capture_output=True, timeout=budget, check=True)
             if out.exists() and _docx_has_content(out):
                 return out, DOCX, ".docx", {"X-Word-Mode": "full-layout"}
@@ -374,7 +389,7 @@ def pdf_to_excel(workdir: Path, src: Path):
     """Tables (or, failing that, text columns) from a PDF into an .xlsx file. Runs in its own process."""
     out = workdir / "output.xlsx"
     try:
-        r = subprocess.run([sys.executable, str(Path(__file__).with_name("worker.py")), "excel", str(src), str(out), str(MAX_EXCEL_PAGES)],
+        r = run_limited([sys.executable, str(Path(__file__).with_name("worker.py")), "excel", str(src), str(out), str(MAX_EXCEL_PAGES)],
                            capture_output=True, text=True, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         raise HTTPException(504, "Conversion timed out. Try a smaller file.")
@@ -406,7 +421,7 @@ def repair_pdf(workdir: Path, src: Path):
         log.info("qpdf repair failed (%s), trying Ghostscript", e)
     if not method:
         try:
-            run(["gs", "-o", str(out), "-sDEVICE=pdfwrite", "-dPDFSETTINGS=/default", "-dQUIET", str(src)])
+            run(["gs", "-dSAFER", "-o", str(out), "-sDEVICE=pdfwrite", "-dPDFSETTINGS=/default", "-dQUIET", str(src)])
             method = "reprinted"
         except Exception as e:                       # includes Ghostscript not being installed
             log.info("Ghostscript repair failed: %s", e)
@@ -425,6 +440,10 @@ def repair_pdf(workdir: Path, src: Path):
 
 def pdf_to_jpg(dpi: int):
     def work(workdir: Path, src: Path):
+        try:
+            check_render_size(src, dpi, MAX_PAGES)
+        except GuardError as e:
+            raise HTTPException(e.status, e.message)
         run(["pdftoppm", "-jpeg", "-r", str(dpi), "-l", str(MAX_PAGES), str(src), str(workdir / "page")])
         images = sorted(workdir.glob("page-*.jpg"))
         if not images:
@@ -441,7 +460,7 @@ def compress(level: str):
     def work(workdir: Path, src: Path):
         out = workdir / "output.pdf"
         run([
-            "gs", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.4", f"-dPDFSETTINGS=/{level}",
+            "gs", "-dSAFER", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.4", f"-dPDFSETTINGS=/{level}",
             "-dNOPAUSE", "-dQUIET", "-dBATCH", f"-sOutputFile={out}", str(src),
         ])
         if not out.exists() or out.stat().st_size == 0:
@@ -486,7 +505,7 @@ def unlock(password: str):
 def ocr(lang: str):
     def work(workdir: Path, src: Path):
         out = workdir / "output.pdf"
-        run(["ocrmypdf", "--skip-text", "--optimize", "1", "-l", lang, str(src), str(out)])
+        run(["ocrmypdf", "--skip-text", "--optimize", "1", "--tesseract-timeout", "60", "--max-image-mpixels", "100", "-l", lang, str(src), str(out)])
         return out, PDF, "-ocr.pdf"
     return work
 
@@ -495,6 +514,8 @@ def ocr(lang: str):
 @app.get("/health")
 def health():
     # "tools" lists the API routes this deployment really has, so you can see at a glance which version is live
+    if not HEALTH_DETAILS:
+        return {"status": "ok"}
     return {
         "status": "ok",
         "tools": sorted({r.path for r in app.routes if getattr(r, "path", "").startswith("/api/")}),
