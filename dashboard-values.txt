@@ -1,0 +1,20 @@
+Render dashboard -> your static site -> Settings -> Headers -> Add header. Path for every row: /*
+
+Name:  Strict-Transport-Security
+Value: max-age=63072000; includeSubDomains
+
+Name:  X-Content-Type-Options
+Value: nosniff
+
+Name:  X-Frame-Options
+Value: DENY
+
+Name:  Referrer-Policy
+Value: strict-origin-when-cross-origin
+
+Name:  Permissions-Policy
+Value: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+
+Name:  Content-Security-Policy-Report-Only
+Value: default-src 'self'; script-src 'self' 'unsafe-inline' https://pagead2.googlesyndication.com https://*.googlesyndication.com https://*.g.doubleclick.net https://partner.googleadservices.com https://tpc.googlesyndication.com https://adservice.google.com https://www.googletagmanager.com https://www.google-analytics.com https://fundingchoicesmessages.google.com https://www.google.com https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https://YOUR-BACKEND-URL https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://*.googlesyndication.com https://*.g.doubleclick.net https://pagead2.googlesyndication.com; frame-src 'self' https://googleads.g.doubleclick.net https://tpc.googlesyndication.com https://www.google.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self' mailto:; frame-ancestors 'none'
+
