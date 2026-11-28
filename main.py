@@ -72,8 +72,6 @@ LO_PROFILE = Path(os.getenv("LO_PROFILE") or Path.home() / "lo_profile")
 office_lock = threading.Lock()
 
 PUBLIC_DOCS = os.getenv("PUBLIC_DOCS", "0").strip().lower() in ("1", "true", "yes")
-print("DEBUG PUBLIC_DOCS:", repr(os.getenv("PUBLIC_DOCS")))
-print("DEBUG DOCS ENABLED:", PUBLIC_DOCS)
 app = FastAPI(title="PDFKit API", docs_url="/docs" if PUBLIC_DOCS else None,
               redoc_url=None, openapi_url="/openapi.json" if PUBLIC_DOCS else None)
 
