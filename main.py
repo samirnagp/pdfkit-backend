@@ -74,7 +74,7 @@ heavy_jobs = threading.BoundedSemaphore(MAX_HEAVY)   # separate lane so a slow O
 LO_PROFILE = Path(os.getenv("LO_PROFILE") or Path.home() / "lo_profile")
 office_lock = threading.Lock()
 
-PUBLIC_DOCS = os.getenv("PUBLIC_DOCS", "0").strip().lower() in ("1", "true", "yes")
+PUBLIC_DOCS = os.getenv("PUBLIC_DOCS", "0") == "1"
 app = FastAPI(title="PDFKit API", docs_url="/docs" if PUBLIC_DOCS else None,
               redoc_url=None, openapi_url="/openapi.json" if PUBLIC_DOCS else None)
 
@@ -561,7 +561,7 @@ def ocr(lang: str):
 
 # ---- Routes ----
 @app.get("/health")
-     def health():
+def health():
     # "tools" lists the API routes this deployment really has, so you can see at a glance which version is live
     if not HEALTH_DETAILS:
         return {"status": "ok"}
