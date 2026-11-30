@@ -560,8 +560,10 @@ def ocr(lang: str):
 
 
 # ---- Routes ----
-@app.get("/health")
-def health():
+@app.get("/healthz")
+def healthz():
+    return {"status": "ok"}
+    def health():
     # "tools" lists the API routes this deployment really has, so you can see at a glance which version is live
     if not HEALTH_DETAILS:
         return {"status": "ok"}
