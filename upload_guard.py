@@ -31,9 +31,11 @@ OLE_EXTS = {".doc", ".xls", ".ppt"}
 OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
 
-def _reject_known_programs(head: bytes, allow_zip: bool = False):
+def _reject_known_programs(head: bytes, allow_zip: bool = False, allow_markup: bool = False):
     h = head.lstrip(b"\xef\xbb\xbf")[:16]
     for sig, what in BAD_START:
+        if allow_markup and what in ("a web page",):
+            continue
         if h.startswith(sig) or h.lower().startswith(sig.lower()):
             raise GuardError(415, f"This file is {what}, not a document.")
     if not allow_zip and h.startswith(b"PK"):
@@ -98,6 +100,10 @@ def check_office(path: Path, ext: str):
     elif ext == ".rtf":
         if not head.lstrip().startswith(b"{\\rtf"):
             raise GuardError(415, "This file does not match its type.")
+    elif ext in {".html", ".htm"}:
+        _reject_known_programs(head, allow_markup=True)
+        if b"\x00" in head:
+            raise GuardError(415, "This is not an HTML file.")
     elif ext == ".csv":
         _reject_known_programs(head)
         if b"\x00" in head:
