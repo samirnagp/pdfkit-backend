@@ -37,7 +37,10 @@ MAX_PAGES = int(os.getenv("MAX_IMAGE_PAGES", "100"))        # PDF -> JPG page ca
 WORD_TIMEOUT = int(os.getenv("WORD_ACCURATE_TIMEOUT", "60"))   # auto mode: most seconds the full-layout converter may take
 WORD_SKIP_MIN = int(os.getenv("WORD_SKIP_MINUTES", "30"))      # after a time-out, auto mode skips full layout for this long (slow server)
 MAX_WORD_PAGES = int(os.getenv("MAX_WORD_PAGES", "30"))     # PDF -> Word page cap (it is CPU heavy)
-MAX_EXCEL_PAGES = int(os.getenv("MAX_EXCEL_PAGES", "50"))   # PDF -> Excel page cap
+MAX_EXCEL_PAGES = int(os.getenv("MAX_EXCEL_PAGES", "50"))
+HTML_MAX_MB = int(os.getenv("HTML_MAX_MB", "5"))             # HTML to PDF: biggest HTML file
+HTML_MAX_PAGES = int(os.getenv("HTML_MAX_PAGES", "100"))     # HTML to PDF: page cap
+HTML_TIMEOUT = int(os.getenv("HTML_TIMEOUT", "60"))          # HTML to PDF: seconds   # PDF -> Excel page cap
 PROXY_SECRET = os.getenv("PROXY_SECRET", "")                 # shared with the Cloudflare Worker (see src/index.js)
 HEALTH_DETAILS = os.getenv("HEALTH_DETAILS", "0") == "1"      # show tool list and job counts on /health
 API_KEY = os.getenv("API_KEY", "")                          # optional: browsers must send it in the X-API-Key header
@@ -61,7 +64,7 @@ ORIGINS = _parse_origins(os.getenv("ALLOWED_ORIGINS", "http://localhost:8080"))
 HEAVY_RATE = int(os.getenv("HEAVY_RATE_PER_MIN", "6"))      # slow tools (Office, PDF to Word, OCR) per IP per minute
 TMP_TTL = int(os.getenv("TMP_TTL_SECONDS", "900"))          # delete leftover upload folders older than this (keep above CONVERT_TIMEOUT)
 SWEEP_EVERY = int(os.getenv("SWEEP_EVERY_SECONDS", "60"))   # how often the cleaner runs
-HEAVY_PATHS = ("/api/word-to-pdf", "/api/excel-to-pdf", "/api/powerpoint-to-pdf", "/api/pdf-to-word", "/api/ocr", "/api/pdf-to-excel")
+HEAVY_PATHS = ("/api/word-to-pdf", "/api/excel-to-pdf", "/api/powerpoint-to-pdf", "/api/pdf-to-word", "/api/ocr", "/api/pdf-to-excel", "/api/word-to-excel", "/api/html-to-pdf")
 
 jobs = threading.BoundedSemaphore(MAX_JOBS)
 heavy_jobs = threading.BoundedSemaphore(MAX_HEAVY)   # separate lane so a slow OCR never blocks quick tools
@@ -71,7 +74,7 @@ heavy_jobs = threading.BoundedSemaphore(MAX_HEAVY)   # separate lane so a slow O
 LO_PROFILE = Path(os.getenv("LO_PROFILE") or Path.home() / "lo_profile")
 office_lock = threading.Lock()
 
-PUBLIC_DOCS = os.getenv("PUBLIC_DOCS", "0").strip().lower() in ("1", "true", "yes")
+PUBLIC_DOCS = os.getenv("PUBLIC_DOCS", "0") == "1"
 app = FastAPI(title="PDFKit API", docs_url="/docs" if PUBLIC_DOCS else None,
               redoc_url=None, openapi_url="/openapi.json" if PUBLIC_DOCS else None)
 
@@ -405,6 +408,52 @@ def pdf_to_excel(workdir: Path, src: Path):
     return out, XLSX, ".xlsx", {"X-Excel-Mode": mode}
 
 
+def word_to_excel(workdir: Path, src: Path):
+    """Tables in a Word file into an .xlsx (one sheet per table). Runs in its own process."""
+    if src.suffix.lower() != ".docx":          # DOC, ODT, RTF: let LibreOffice make a DOCX first
+        with office_lock:
+            run(["soffice", f"-env:UserInstallation=file://{LO_PROFILE}", "--headless", "--norestore",
+                 "--convert-to", "docx", "--outdir", str(workdir), str(src)])
+        src = workdir / "input.docx"
+        if not src.exists():
+            raise HTTPException(422, "Conversion failed.")
+    out = workdir / "output.xlsx"
+    try:
+        r = run_limited([sys.executable, str(Path(__file__).with_name("worker.py")), "wordexcel", str(src), str(out)],
+                        capture_output=True, text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "Conversion timed out. Try a smaller file.")
+    if r.returncode == 2:
+        raise HTTPException(422, "No tables or text were found in this document.")
+    if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        log.error("word-excel worker failed: %s", (r.stderr or "")[-500:])
+        raise HTTPException(422, "Could not read this document. It may be damaged or password-protected.")
+    try:
+        mode = json.loads(r.stdout.strip().splitlines()[-1]).get("mode", "tables")
+    except Exception:
+        mode = "tables"
+    return out, XLSX, ".xlsx", {"X-Excel-Mode": mode}
+
+
+def html_to_pdf(page: str):
+    def work(workdir: Path, src: Path):
+        if src.stat().st_size > HTML_MAX_MB * 1024 * 1024:
+            raise HTTPException(413, f"HTML file too large (max {HTML_MAX_MB} MB).")
+        out = workdir / "output.pdf"
+        try:
+            r = run_limited([sys.executable, str(Path(__file__).with_name("worker.py")), "html", str(src), str(out), page, str(HTML_MAX_PAGES)],
+                            capture_output=True, text=True, timeout=HTML_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise HTTPException(504, "Conversion timed out. Try a smaller file.")
+        if r.returncode == 3:
+            raise HTTPException(413, f"Too many pages (max {HTML_MAX_PAGES}).")
+        if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+            log.error("html worker failed: %s", (r.stderr or "")[-500:])
+            raise HTTPException(422, "Could not convert this HTML file.")
+        return out, PDF, ".pdf"
+    return work
+
+
 def repair_pdf(workdir: Path, src: Path):
     """Rebuild a damaged PDF: first with qpdf (through pikepdf), then, if that fails, by re-printing it with Ghostscript."""
     import pikepdf
@@ -580,6 +629,18 @@ def api_unlock(file: UploadFile = File(...), password: str = Form("")):
 @app.post("/api/pdf-to-excel")
 def api_pdf_to_excel(file: UploadFile = File(...)):
     return process(file, {".pdf"}, pdf_to_excel, heavy=True)
+
+
+@app.post("/api/word-to-excel")
+def api_word_to_excel(file: UploadFile = File(...)):
+    return process(file, {".docx", ".doc", ".odt", ".rtf"}, word_to_excel, heavy=True)
+
+
+@app.post("/api/html-to-pdf")
+def api_html_to_pdf(file: UploadFile = File(...), page: str = Form("A4")):
+    if page not in ("A4", "Letter"):
+        raise HTTPException(400, "page must be A4 or Letter.")
+    return process(file, {".html", ".htm"}, html_to_pdf(page), heavy=True)
 
 
 @app.post("/api/repair")
