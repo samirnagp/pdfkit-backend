@@ -9,3 +9,4 @@ python-docx==1.1.2
 pdfplumber==0.11.6
 openpyxl==3.1.5
 PyMuPDF==1.25.5
+weasyprint==65.1
