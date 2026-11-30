@@ -10,6 +10,19 @@ sys.path.insert(0, str(ROOT))
 tmp = Path(tempfile.mkdtemp())
 
 
+def need_office():
+    """The Word to Excel tests need python-docx and openpyxl. Skip them if they are not installed."""
+    try:
+        import docx, openpyxl  # noqa: F401
+    except ImportError:
+        try:
+            import pytest
+            pytest.skip("python-docx / openpyxl not installed")
+        except ImportError:
+            return False
+    return True
+
+
 def make_docx(path, with_table=True, text="Hello"):
     from docx import Document
     d = Document()
@@ -28,6 +41,8 @@ def worker(*args):
 
 
 def test_word_to_excel_tables_and_formula_safety():
+    if not need_office():
+        return
     from openpyxl import load_workbook
     src, out = tmp / "a.docx", tmp / "a.xlsx"
     make_docx(src)
@@ -41,6 +56,8 @@ def test_word_to_excel_tables_and_formula_safety():
 
 
 def test_word_without_tables_gives_text_sheet():
+    if not need_office():
+        return
     from openpyxl import load_workbook
     src, out = tmp / "b.docx", tmp / "b.xlsx"
     make_docx(src, with_table=False, text="Only a paragraph")
@@ -49,6 +66,8 @@ def test_word_without_tables_gives_text_sheet():
 
 
 def test_empty_word_file_exit_code_2():
+    if not need_office():
+        return
     from docx import Document
     src = tmp / "c.docx"
     Document().save(src)
