@@ -241,14 +241,62 @@ def process(up: UploadFile, exts: set, work, heavy: bool = False, lenient: bool 
 PDF = "application/pdf"
 
 
+def prepare_excel_for_pdf(workdir: Path, src: Path) -> Path:
+    """Apply spreadsheet print settings before PDF export.
+
+    XLSX workbooks are configured to fit all used columns to one page width,
+    while allowing rows to flow over as many pages as needed. Other supported
+    spreadsheet formats retain LibreOffice's existing import/print settings.
+    If an XLSX contains features openpyxl cannot preserve, keep the original
+    file rather than blocking a conversion that previously worked.
+    """
+    if src.suffix.lower() != ".xlsx":
+        return src
+
+    try:
+        from openpyxl import load_workbook
+        from openpyxl.worksheet.properties import PageSetupProperties
+
+        workbook = load_workbook(src)
+        for sheet in workbook.worksheets:
+            if sheet.sheet_state != "visible":
+                continue
+
+            setup = sheet.sheet_properties.pageSetUpPr
+            if setup is None:
+                sheet.sheet_properties.pageSetUpPr = PageSetupProperties(
+                    fitToPage=True, autoPageBreaks=False
+                )
+            else:
+                setup.fitToPage = True
+                setup.autoPageBreaks = False
+
+            # Fit width only: 0 means no fixed page-count limit vertically.
+            sheet.page_setup.fitToWidth = 1
+            sheet.page_setup.fitToHeight = 0
+            sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
+            if sheet.max_column > 6:
+                sheet.page_setup.orientation = "landscape"
+            elif not sheet.page_setup.orientation:
+                sheet.page_setup.orientation = "portrait"
+
+        prepared = workdir / "input-print-ready.xlsx"
+        workbook.save(prepared)
+        return prepared
+    except Exception as exc:
+        log.warning("Could not apply Excel print layout; using original workbook: %s", exc)
+        return src
+
+
 def office_to_pdf(workdir: Path, src: Path):
+    conversion_src = prepare_excel_for_pdf(workdir, src)
     with office_lock:
         run([
             "soffice", f"-env:UserInstallation=file://{LO_PROFILE}",
             "--headless", "--norestore", "--convert-to", "pdf",
-            "--outdir", str(workdir), str(src),
+            "--outdir", str(workdir), str(conversion_src),
         ])
-    out = workdir / "input.pdf"
+    out = workdir / f"{conversion_src.stem}.pdf"
     if not out.exists():
         raise HTTPException(422, "Conversion failed.")
     return out, PDF, ".pdf"
