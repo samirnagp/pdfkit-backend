@@ -137,3 +137,32 @@ def test_client_cannot_choose_its_rate_limit_identity_with_forwarded_for(client,
     )
     assert first.status_code == 415
     assert second.status_code == 429
+
+
+
+def test_excel_to_pdf_prepares_xlsx_to_fit_one_page_width(tmp_path):
+    from openpyxl import Workbook, load_workbook
+
+    source = tmp_path / "wide.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Wide data"
+    sheet.append(["A", "B", "C", "D", "E", "F", "G"])
+    sheet.append([1, 2, 3, 4, 5, 6, 7])
+    workbook.save(source)
+
+    prepared_path = main.prepare_excel_for_pdf(tmp_path, source)
+    assert prepared_path != source
+    prepared = load_workbook(prepared_path)
+    settings = prepared["Wide data"].page_setup
+    assert prepared["Wide data"].sheet_properties.pageSetUpPr.fitToPage is True
+    assert settings.fitToWidth == 1
+    assert settings.fitToHeight == 0
+    assert settings.orientation == "landscape"
+    assert settings.paperSize == settings.PAPERSIZE_A4
+
+
+def test_excel_to_pdf_keeps_non_xlsx_source_unchanged(tmp_path):
+    source = tmp_path / "legacy.xls"
+    source.write_bytes(b"legacy")
+    assert main.prepare_excel_for_pdf(tmp_path, source) == source
