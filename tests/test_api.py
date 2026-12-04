@@ -159,7 +159,7 @@ def test_excel_to_pdf_prepares_xlsx_to_fit_one_page_width(tmp_path):
     assert settings.fitToWidth == 1
     assert settings.fitToHeight == 0
     assert settings.orientation == "landscape"
-    assert settings.paperSize == "9"  # A4 paper size code
+    assert settings.paperSize == 9  # A4 paper size code
 
 
 def test_excel_to_pdf_keeps_non_xlsx_source_unchanged(tmp_path):
