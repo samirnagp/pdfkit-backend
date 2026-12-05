@@ -242,12 +242,12 @@ PDF = "application/pdf"
 
 
 def prepare_excel_for_pdf(workdir: Path, src: Path) -> Path:
-    """Prepare XLSX print layout while preferring readable text over forced scaling.
+    """Prepare XLSX print layout to keep all columns together.
 
-    Missing column widths are estimated from cell contents. Narrow sheets may
-    fit to one page wide; wide sheets are allowed to span horizontal pages.
-    Rows can span as many pages as needed. Other spreadsheet formats retain
-    LibreOffice's existing import/print settings.
+    Missing column widths are estimated from cell contents. XLSX sheets are
+    scaled to one page wide while rows may continue across multiple pages.
+    Other spreadsheet formats retain LibreOffice's existing import/print
+    settings.
     """
     if src.suffix.lower() != ".xlsx":
         return src
