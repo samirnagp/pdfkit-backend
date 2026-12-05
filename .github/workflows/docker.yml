@@ -16,6 +16,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install LibreOffice for real spreadsheet rendering tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libreoffice-calc fonts-liberation
+          soffice --version
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -24,7 +29,7 @@ jobs:
         run: python -m pip install -r requirements-test.txt
       - name: Compile Python files
         run: python -m py_compile main.py worker.py tests/*.py
-      - name: Run API contract and security tests
+      - name: Run API contract, security, and LibreOffice integration tests
         run: python -m pytest -q
 
   docker:

@@ -241,14 +241,88 @@ def process(up: UploadFile, exts: set, work, heavy: bool = False, lenient: bool 
 PDF = "application/pdf"
 
 
+def prepare_excel_for_pdf(workdir: Path, src: Path) -> Path:
+    """Prepare XLSX print layout while preferring readable text over forced scaling.
+
+    Missing column widths are estimated from cell contents. Narrow sheets may
+    fit to one page wide; wide sheets are allowed to span horizontal pages.
+    Rows can span as many pages as needed. Other spreadsheet formats retain
+    LibreOffice's existing import/print settings.
+    """
+    if src.suffix.lower() != ".xlsx":
+        return src
+
+    try:
+        from openpyxl import load_workbook
+        from openpyxl.worksheet.properties import PageSetupProperties
+        from openpyxl.utils import get_column_letter
+
+        workbook = load_workbook(src)
+        for sheet in workbook.worksheets:
+            if sheet.sheet_state != "visible":
+                continue
+
+            # Add useful widths only where the workbook has not set one.
+            # Preserve deliberate author-supplied widths and cap auto widths
+            # so a single long cell cannot make the whole sheet impractical.
+            for column_number in range(1, sheet.max_column + 1):
+                letter = get_column_letter(column_number)
+                has_explicit_width = letter in sheet.column_dimensions
+                dimension = sheet.column_dimensions[letter]
+                if not has_explicit_width or not dimension.customWidth:
+                    longest = max(
+                        (len(str(cell.value)) for cell in sheet[letter] if cell.value is not None),
+                        default=8,
+                    )
+                    dimension.width = min(max(longest + 2, 10), 32)
+
+            total_width = sum(
+                sheet.column_dimensions[get_column_letter(i)].width or 8.43
+                for i in range(1, sheet.max_column + 1)
+            )
+
+            setup = sheet.sheet_properties.pageSetUpPr
+            if setup is None:
+                sheet.sheet_properties.pageSetUpPr = PageSetupProperties(
+                    fitToPage=True, autoPageBreaks=False
+                )
+            else:
+                setup.fitToPage = True
+                setup.autoPageBreaks = False
+
+            # Fit only reasonably narrow sheets to one page wide. Wider sheets
+            # keep their natural scale and continue on additional horizontal pages.
+            sheet.page_setup.fitToWidth = 1 if total_width <= 110 else 0
+            sheet.page_setup.fitToHeight = 0
+            sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
+            if sheet.max_column > 6:
+                sheet.page_setup.orientation = "landscape"
+            elif not sheet.page_setup.orientation:
+                sheet.page_setup.orientation = "portrait"
+
+            # Reduce wasted printable area without changing the sheet's content.
+            sheet.page_margins.left = 0.25
+            sheet.page_margins.right = 0.25
+            sheet.page_margins.top = 0.5
+            sheet.page_margins.bottom = 0.5
+
+        prepared = workdir / "input-print-ready.xlsx"
+        workbook.save(prepared)
+        return prepared
+    except Exception as exc:
+        log.warning("Could not apply Excel print layout; using original workbook: %s", exc)
+        return src
+
+
 def office_to_pdf(workdir: Path, src: Path):
+    conversion_src = prepare_excel_for_pdf(workdir, src)
     with office_lock:
         run([
             "soffice", f"-env:UserInstallation=file://{LO_PROFILE}",
             "--headless", "--norestore", "--convert-to", "pdf",
-            "--outdir", str(workdir), str(src),
+            "--outdir", str(workdir), str(conversion_src),
         ])
-    out = workdir / "input.pdf"
+    out = workdir / f"{conversion_src.stem}.pdf"
     if not out.exists():
         raise HTTPException(422, "Conversion failed.")
     return out, PDF, ".pdf"
