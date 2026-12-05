@@ -75,17 +75,32 @@ def test_excel_to_pdf_fits_wide_workbook_to_one_page_width_and_multiple_pages(tm
     assert pdf_path.stat().st_size > 0
 
     with fitz.open(pdf_path) as pdf:
-        # The wide sheet should preserve readable scale by continuing across
-        # horizontal pages, and 80 rows should continue vertically as needed.
+        # All columns must stay together on every page; rows continue vertically.
         assert len(pdf) >= 2
 
-        all_page_text = "\\n".join(page.get_text("text") for page in pdf)
-        missing_headers = [header for header in headers if header not in all_page_text]
-        assert not missing_headers, (
-            "The PDF is missing columns: " + ", ".join(missing_headers)
+        page_texts = [page.get_text("text") for page in pdf]
+        for page_number, page_text in enumerate(page_texts, start=1):
+            missing_headers = [
+                header for header in headers if header not in page_text
+            ]
+            assert not missing_headers, (
+                f"Page {page_number} is missing column headers: "
+                + ", ".join(missing_headers)
+            )
+
+        # Every generated invoice must be present, not just the first and last.
+        import re
+
+        invoice_ids = {
+            match.group(0)
+            for page_text in page_texts
+            for match in re.finditer(r"INV-\\d{4}", page_text)
+        }
+        expected_invoice_ids = {f"INV-{number:04d}" for number in range(1, 81)}
+        assert invoice_ids == expected_invoice_ids, (
+            f"Missing invoice IDs: {sorted(expected_invoice_ids - invoice_ids)}; "
+            f"unexpected IDs: {sorted(invoice_ids - expected_invoice_ids)}"
         )
-        assert "INV-0001" in all_page_text
-        assert "INV-0080" in all_page_text
 
         # The sheet's first page should be A4 landscape.
         assert pdf[0].rect.width > pdf[0].rect.height
