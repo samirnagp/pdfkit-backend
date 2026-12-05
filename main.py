@@ -267,8 +267,9 @@ def prepare_excel_for_pdf(workdir: Path, src: Path) -> Path:
             # so a single long cell cannot make the whole sheet impractical.
             for column_number in range(1, sheet.max_column + 1):
                 letter = get_column_letter(column_number)
+                has_explicit_width = letter in sheet.column_dimensions
                 dimension = sheet.column_dimensions[letter]
-                if dimension.width is None:
+                if not has_explicit_width or not dimension.customWidth:
                     longest = max(
                         (len(str(cell.value)) for cell in sheet[letter] if cell.value is not None),
                         default=8,
