@@ -94,7 +94,7 @@ def test_excel_to_pdf_fits_wide_workbook_to_one_page_width_and_multiple_pages(tm
         invoice_ids = {
             match.group(0)
             for page_text in page_texts
-            for match in re.finditer(r"INV-\\d{4}", page_text)
+            for match in re.finditer(r"INV-\d{4}", page_text)
         }
         expected_invoice_ids = {f"INV-{number:04d}" for number in range(1, 81)}
         assert invoice_ids == expected_invoice_ids, (
