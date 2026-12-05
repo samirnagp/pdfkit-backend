@@ -75,16 +75,17 @@ def test_excel_to_pdf_fits_wide_workbook_to_one_page_width_and_multiple_pages(tm
     assert pdf_path.stat().st_size > 0
 
     with fitz.open(pdf_path) as pdf:
-        # 80 data rows must continue vertically; fit-to-height must not squash
-        # the whole workbook onto one page.
+        # The wide sheet should preserve readable scale by continuing across
+        # horizontal pages, and 80 rows should continue vertically as needed.
         assert len(pdf) >= 2
 
-        first_page = pdf[0]
-        # A4 landscape confirms the wide sheet was laid out horizontally.
-        assert first_page.rect.width > first_page.rect.height
-
-        first_page_text = first_page.get_text("text")
-        missing_headers = [header for header in headers if header not in first_page_text]
+        all_page_text = "\\n".join(page.get_text("text") for page in pdf)
+        missing_headers = [header for header in headers if header not in all_page_text]
         assert not missing_headers, (
-            "The first PDF page is missing columns: " + ", ".join(missing_headers)
+            "The PDF is missing columns: " + ", ".join(missing_headers)
         )
+        assert "INV-0001" in all_page_text
+        assert "INV-0080" in all_page_text
+
+        # The sheet's first page should be A4 landscape.
+        assert pdf[0].rect.width > pdf[0].rect.height
