@@ -290,10 +290,13 @@ def prepare_excel_for_pdf(workdir: Path, src: Path) -> Path:
                 setup.fitToPage = True
                 setup.autoPageBreaks = False
 
-            # Fit only reasonably narrow sheets to one page wide. Wider sheets
-            # keep their natural scale and continue on additional horizontal pages.
-            sheet.page_setup.fitToWidth = 1 if total_width <= 110 else 0
+            # Keep every column together on each printed page. Rows may continue
+            # vertically across pages, with the header row repeated for context.
+            # Wide sheets may scale down; landscape orientation and auto-width caps
+            # help preserve readability without splitting related columns apart.
+            sheet.page_setup.fitToWidth = 1
             sheet.page_setup.fitToHeight = 0
+            sheet.print_title_rows = "1:1"
             sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
             if sheet.max_column > 6:
                 sheet.page_setup.orientation = "landscape"
