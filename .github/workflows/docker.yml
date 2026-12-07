@@ -123,7 +123,7 @@ jobs:
           NETWORK="easypdf_default"
 
           test "$TARGET" = "staging"
-          docker image inspect "$IMAGE" >/dev/null
+          docker pull "$IMAGE"
           docker inspect "$NAME" >/dev/null 2>&1 || {
             echo "Staging container $NAME is missing; refusing to create a differently configured service."
             exit 1
@@ -216,7 +216,7 @@ jobs:
           NETWORK="easypdf_default"
 
           test "$TARGET" = "production"
-          docker image inspect "$IMAGE" >/dev/null
+          docker pull "$IMAGE"
           docker inspect "$NAME" >/dev/null 2>&1 || {
             echo "Production container $NAME is missing; refusing deployment."
             exit 1
