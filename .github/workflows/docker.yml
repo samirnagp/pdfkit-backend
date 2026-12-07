@@ -1,4 +1,4 @@
-name: Test and build backend image
+name: Test, build, and deploy backend
 
 on:
   push:
@@ -6,10 +6,20 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      deploy_production:
+        description: "Request production deployment after staging succeeds (requires approval)"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   packages: write
+
+concurrency:
+  group: easypdf-backend-deploy
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -62,3 +72,189 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy-staging:
+    if: github.event_name != 'pull_request'
+    needs: docker
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    steps:
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.HOSTINGER_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.HOSTINGER_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/hostinger_key
+          chmod 600 ~/.ssh/hostinger_key
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+      - name: Log in to GHCR on Hostinger
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+          HOSTINGER_SSH_PORT: ${{ secrets.HOSTINGER_SSH_PORT }}
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+        run: |
+          PORT="${HOSTINGER_SSH_PORT:-22}"
+          printf '%s' "$GHCR_READ_TOKEN" | ssh -i ~/.ssh/hostinger_key -p "$PORT" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "$HOSTINGER_USER@$HOSTINGER_HOST" \
+            "docker login ghcr.io -u '$GHCR_USERNAME' --password-stdin"
+      - name: Deploy staging and verify health (automatic)
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+          HOSTINGER_SSH_PORT: ${{ secrets.HOSTINGER_SSH_PORT }}
+          IMAGE: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+        run: |
+          PORT="${HOSTINGER_SSH_PORT:-22}"
+          ssh -i ~/.ssh/hostinger_key -p "$PORT" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "$HOSTINGER_USER@$HOSTINGER_HOST" "bash -s -- staging '$IMAGE'" <<'REMOTE'
+          set -Eeuo pipefail
+          TARGET="$1"
+          IMAGE="$2"
+          NAME="pdfkit-api-staging-candidate-live"
+          HOST_PORT="8002"
+          BIND="127.0.0.1"
+          NETWORK="easypdf_default"
+
+          test "$TARGET" = "staging"
+          docker image inspect "$IMAGE" >/dev/null
+          docker inspect "$NAME" >/dev/null 2>&1 || {
+            echo "Staging container $NAME is missing; refusing to create a differently configured service."
+            exit 1
+          }
+
+          ENV_FILE="$(mktemp)"
+          docker inspect "$NAME" --format '{{range .Config.Env}}{{println .}}{{end}}' > "$ENV_FILE"
+          chmod 600 "$ENV_FILE"
+          BACKUP="${NAME}-pre-gha-$(date +%Y%m%d%H%M%S)"
+          docker stop "$NAME"
+          docker rename "$NAME" "$BACKUP"
+
+          if ! docker run -d --name "$NAME" --network "$NETWORK" \
+            --publish "$BIND:$HOST_PORT:8000" --env-file "$ENV_FILE" \
+            --restart unless-stopped --user app --workdir /app "$IMAGE"; then
+            docker rename "$BACKUP" "$NAME"
+            docker start "$NAME"
+            rm -f "$ENV_FILE"
+            exit 1
+          fi
+          rm -f "$ENV_FILE"
+
+          HEALTHY=0
+          for attempt in $(seq 1 30); do
+            if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${HOST_PORT}/health', timeout=3)" >/dev/null 2>&1; then
+              HEALTHY=1
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$HEALTHY" -ne 1 ]; then
+            echo "Staging health check failed; restoring previous container."
+            docker rm -f "$NAME" >/dev/null 2>&1 || true
+            docker rename "$BACKUP" "$NAME"
+            docker start "$NAME"
+            exit 1
+          fi
+
+          echo "Staging deployment healthy. Previous container retained as $BACKUP."
+          REMOTE
+
+  deploy-production:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_production
+    needs: [docker, deploy-staging]
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    steps:
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.HOSTINGER_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.HOSTINGER_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/hostinger_key
+          chmod 600 ~/.ssh/hostinger_key
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+      - name: Log in to GHCR on Hostinger
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+          HOSTINGER_SSH_PORT: ${{ secrets.HOSTINGER_SSH_PORT }}
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+        run: |
+          PORT="${HOSTINGER_SSH_PORT:-22}"
+          printf '%s' "$GHCR_READ_TOKEN" | ssh -i ~/.ssh/hostinger_key -p "$PORT" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "$HOSTINGER_USER@$HOSTINGER_HOST" \
+            "docker login ghcr.io -u '$GHCR_USERNAME' --password-stdin"
+      - name: Deploy production with automatic container rollback
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+          HOSTINGER_SSH_PORT: ${{ secrets.HOSTINGER_SSH_PORT }}
+          IMAGE: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+        run: |
+          PORT="${HOSTINGER_SSH_PORT:-22}"
+          ssh -i ~/.ssh/hostinger_key -p "$PORT" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "$HOSTINGER_USER@$HOSTINGER_HOST" "bash -s -- production '$IMAGE'" <<'REMOTE'
+          set -Eeuo pipefail
+          TARGET="$1"
+          IMAGE="$2"
+          NAME="pdfkit-api"
+          HOST_PORT="8000"
+          BIND="0.0.0.0"
+          NETWORK="easypdf_default"
+
+          test "$TARGET" = "production"
+          docker image inspect "$IMAGE" >/dev/null
+          docker inspect "$NAME" >/dev/null 2>&1 || {
+            echo "Production container $NAME is missing; refusing deployment."
+            exit 1
+          }
+
+          ENV_FILE="$(mktemp)"
+          docker inspect "$NAME" --format '{{range .Config.Env}}{{println .}}{{end}}' > "$ENV_FILE"
+          chmod 600 "$ENV_FILE"
+          BACKUP="${NAME}-pre-gha-$(date +%Y%m%d%H%M%S)"
+          docker stop "$NAME"
+          docker rename "$NAME" "$BACKUP"
+
+          if ! docker run -d --name "$NAME" --network "$NETWORK" \
+            --publish "$BIND:$HOST_PORT:8000" --env-file "$ENV_FILE" \
+            --restart unless-stopped --memory 2g --user app --workdir /app "$IMAGE"; then
+            docker rename "$BACKUP" "$NAME"
+            docker start "$NAME"
+            rm -f "$ENV_FILE"
+            exit 1
+          fi
+          rm -f "$ENV_FILE"
+
+          HEALTHY=0
+          for attempt in $(seq 1 30); do
+            if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${HOST_PORT}/health', timeout=3)" >/dev/null 2>&1; then
+              HEALTHY=1
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$HEALTHY" -ne 1 ]; then
+            echo "Production health check failed; restoring previous container."
+            docker rm -f "$NAME" >/dev/null 2>&1 || true
+            docker rename "$BACKUP" "$NAME"
+            docker start "$NAME"
+            exit 1
+          fi
+
+          echo "Production deployment healthy. Previous container retained as $BACKUP."
+          REMOTE
