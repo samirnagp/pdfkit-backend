@@ -62,7 +62,7 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=raw,value=latest
-            type=sha
+            type=sha,format=long
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
