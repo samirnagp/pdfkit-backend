@@ -210,6 +210,8 @@ def process(up: UploadFile, exts: set, work, heavy: bool = False, lenient: bool 
         try:
             t0 = time.time()
             out, media, suffix, *extra = work(workdir, src)
+            if media == DOCX:
+                normalize_docx_compatibility(out)
             log.info("%s finished in %.1fs", getattr(work, "__qualname__", "job"), time.time() - t0)
         finally:
             lane.release()
@@ -398,6 +400,47 @@ def pdf_to_word_fast(workdir: Path, src: Path):
 
 
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def normalize_docx_compatibility(path: Path) -> None:
+    """Remove an obsolete Word 2010 compatibility-mode declaration in-place.
+
+    The rest of the DOCX package and all other compatibility settings are kept
+    intact. Rewriting only word/settings.xml avoids changing document content,
+    styles, relationships, images, or page layout.
+    """
+    from lxml import etree
+
+    settings_name = "word/settings.xml"
+    temp_path = path.with_suffix(".normalized.docx")
+    changed = False
+    try:
+        with zipfile.ZipFile(path, "r") as source:
+            if settings_name not in source.namelist():
+                return
+            settings = etree.fromstring(source.read(settings_name))
+            ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+            for item in settings.xpath(
+                ".//w:compatSetting[@w:name='compatibilityMode'][@w:val='14']",
+                namespaces=ns,
+            ):
+                parent = item.getparent()
+                if parent is not None:
+                    parent.remove(item)
+                    changed = True
+            if not changed:
+                return
+            updated_settings = etree.tostring(
+                settings, xml_declaration=True, encoding="UTF-8", standalone=True
+            )
+            with zipfile.ZipFile(temp_path, "w") as target:
+                for info in source.infolist():
+                    data = updated_settings if info.filename == settings_name else source.read(info.filename)
+                    target.writestr(info, data)
+        temp_path.replace(path)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
 
 
 def pdf_to_word_images(workdir: Path, src: Path):
