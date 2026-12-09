@@ -357,6 +357,75 @@ def _page_count(src: Path):
         return None
 
 
+def normalize_docx_compatibility(path: Path) -> Path:
+    """Remove legacy Word compatibilityMode=14 without corrupting OOXML prefixes.
+
+    ElementTree stores namespace URIs internally, but mc:Ignorable contains
+    prefix names as plain text. Registering the original prefixes before
+    serialization keeps values such as mc:Ignorable="w14" valid.
+    """
+    import xml.etree.ElementTree as ET
+
+    if not path.is_file():
+        raise FileNotFoundError(path)
+
+    namespaces = {
+        "mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
+        "o": "urn:schemas-microsoft-com:office:office",
+        "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
+        "v": "urn:schemas-microsoft-com:vml",
+        "w10": "urn:schemas-microsoft-com:office:word",
+        "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+        "w14": "http://schemas.microsoft.com/office/word/2010/wordml",
+        "sl": "http://schemas.openxmlformats.org/schemaLibrary/2006/main",
+    }
+
+    for prefix, uri in namespaces.items():
+        ET.register_namespace(prefix, uri)
+
+    ns = namespaces["w"]
+    with zipfile.ZipFile(path, "r") as source_zip:
+        settings = source_zip.read("word/settings.xml")
+        root = ET.fromstring(settings)
+
+        removed = 0
+        for item in list(root.findall(f".//{{{ns}}}compatSetting")):
+            name = item.get(f"{{{ns}}}name")
+            value = item.get(f"{{{ns}}}val")
+            if name == "compatibilityMode" and value == "14":
+                parent = root
+                for candidate in root.iter():
+                    if item in list(candidate):
+                        parent = candidate
+                        break
+                parent.remove(item)
+                removed += 1
+
+        if not removed:
+            return path
+
+        updated_settings = ET.tostring(
+            root, encoding="utf-8", xml_declaration=True
+        )
+        temp_path = path.with_name(path.name + ".compat-tmp")
+        try:
+            with zipfile.ZipFile(temp_path, "w") as target:
+                for entry in source_zip.infolist():
+                    data = (
+                        updated_settings
+                        if entry.filename == "word/settings.xml"
+                        else source_zip.read(entry.filename)
+                    )
+                    target.writestr(entry, data)
+            temp_path.replace(path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink()
+
+    return path
+
+
 def _docx_has_content(path: Path) -> bool:
     """True if the Word file holds some text or at least one picture (so we never hand back an empty document)."""
     try:
@@ -444,6 +513,7 @@ def pdf_to_word_auto(workdir: Path, src: Path):
             run_limited([sys.executable, "-W", "ignore", "-c", WORD_SCRIPT, str(src), str(out)],
                            capture_output=True, timeout=budget, check=True)
             if out.exists() and _docx_has_content(out):
+                normalize_docx_compatibility(out)
                 return out, DOCX, ".docx", {"X-Word-Mode": "full-layout"}
             log.warning("full-layout conversion produced an empty document")
         except subprocess.TimeoutExpired:
