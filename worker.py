@@ -226,55 +226,88 @@ def _parse_coordinate_ocr(tsv_text, box_text, image_height):
 
 
 def _coordinate_ocr_invoice_rows(pdf_path, workdir, max_pages):
-    """Try coordinate reconstruction on scanned invoice pages; None means unsupported."""
-    import pdfplumber
+    """Reconstruct invoice columns from OCR text already embedded by OCRmyPDF.
 
-    with pdfplumber.open(pdf_path) as pdf:
-        page_count = min(len(pdf.pages), max_pages)
+    This deliberately performs no second Tesseract pass: pdfplumber reads the
+    searchable text layer and its character geometry from the OCR PDF.
+    """
+    import math
+    import pdfplumber
 
     all_rows = []
     processed_pages = 0
-    for page_number in range(1, page_count + 1):
-        prefix = Path(workdir) / ("coordinate-page-%d" % page_number)
-        image_path = Path(str(prefix) + ".png")
-        render = subprocess.run(
-            ["pdftoppm", "-f", str(page_number), "-l", str(page_number),
-             "-r", "200", "-png", "-singlefile", str(pdf_path), str(prefix)],
-            capture_output=True, text=True, timeout=60,
-        )
-        if render.returncode != 0 or not image_path.is_file():
-            return None
-        image_bytes = image_path.read_bytes()
-        if len(image_bytes) < 24 or image_bytes[:8] != b"\x89PNG\r\n\x1a\n":
-            return None
-        image_height = struct.unpack(">I", image_bytes[20:24])[0]
-        try:
-            tsv = subprocess.run(
-                ["tesseract", str(image_path), "stdout", "--psm", "6", "tsv"],
-                capture_output=True, text=True, timeout=EXCEL_TESSERACT_TIMEOUT + 30,
+    with pdfplumber.open(pdf_path) as pdf:
+        pages = pdf.pages[:max_pages]
+        page_count = len(pages)
+        for page_number, page in enumerate(pages, start=1):
+            words = page.extract_words(
+                x_tolerance=2, y_tolerance=3,
+                keep_blank_chars=False, use_text_flow=False,
+            ) or []
+            chars = [
+                char for char in page.chars
+                if str(char.get("text", "")).strip()
+                and len(str(char.get("text", ""))) == 1
+            ]
+            if not words or not chars:
+                continue
+
+            # Group OCR words into visual lines using their top coordinates.
+            line_groups = []
+            for word in sorted(words, key=lambda item: (item["top"], item["x0"])):
+                match = next(
+                    (group for group in line_groups
+                     if abs(group["top"] - word["top"]) <= 3),
+                    None,
+                )
+                if match is None:
+                    match = {"top": word["top"], "words": []}
+                    line_groups.append(match)
+                match["words"].append(word)
+
+            tsv_buffer = io.StringIO()
+            writer = csv.writer(tsv_buffer, delimiter="\\t", lineterminator="\\n")
+            writer.writerow([
+                "level", "page_num", "block_num", "par_num", "line_num",
+                "word_num", "left", "top", "width", "height", "conf", "text",
+            ])
+            for line_number, group in enumerate(line_groups, start=1):
+                for word_number, word in enumerate(
+                    sorted(group["words"], key=lambda item: item["x0"]), start=1
+                ):
+                    left = math.floor(word["x0"])
+                    top = math.floor(word["top"])
+                    right = math.ceil(word["x1"])
+                    bottom = math.ceil(word["bottom"])
+                    writer.writerow([
+                        5, page_number, 1, 1, line_number, word_number,
+                        left, top, max(1, right-left), max(1, bottom-top),
+                        95, word["text"],
+                    ])
+
+            box_lines = []
+            for char in chars:
+                # Tesseract makebox coordinates use a bottom-left origin;
+                # pdfplumber uses a top-left origin.
+                x0 = math.floor(char["x0"])
+                x1 = math.ceil(char["x1"])
+                y0 = math.floor(page.height - char["bottom"])
+                y1 = math.ceil(page.height - char["top"])
+                glyph = str(char["text"])
+                if any(ch.isspace() for ch in glyph):
+                    continue
+                box_lines.append(
+                    "%s %d %d %d %d %d" %
+                    (glyph, x0, y0, x1, y1, page_number)
+                )
+
+            parsed = _parse_coordinate_ocr(
+                tsv_buffer.getvalue(), "\\n".join(box_lines), page.height
             )
-        except subprocess.TimeoutExpired:
-            raise RuntimeError(
-                "Coordinate OCR TSV timed out on page %d after %d seconds."
-                % (page_number, EXCEL_TESSERACT_TIMEOUT + 30)
-            )
-        try:
-            boxes = subprocess.run(
-                ["tesseract", str(image_path), "stdout", "--psm", "6", "makebox"],
-                capture_output=True, text=True, timeout=EXCEL_TESSERACT_TIMEOUT + 30,
-            )
-        except subprocess.TimeoutExpired:
-            raise RuntimeError(
-                "Coordinate OCR character-box pass timed out on page %d after %d seconds."
-                % (page_number, EXCEL_TESSERACT_TIMEOUT + 30)
-            )
-        if tsv.returncode != 0 or boxes.returncode != 0:
-            return None
-        parsed = _parse_coordinate_ocr(tsv.stdout, boxes.stdout, image_height)
-        if parsed:
-            _headers, rows = parsed
-            all_rows.extend(rows)
-            processed_pages += 1
+            if parsed:
+                _headers, rows = parsed
+                all_rows.extend(rows)
+                processed_pages += 1
 
     if len(all_rows) < 2:
         return None
