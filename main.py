@@ -38,6 +38,9 @@ WORD_TIMEOUT = int(os.getenv("WORD_ACCURATE_TIMEOUT", "60"))   # auto mode: most
 WORD_SKIP_MIN = int(os.getenv("WORD_SKIP_MINUTES", "30"))      # after a time-out, auto mode skips full layout for this long (slow server)
 MAX_WORD_PAGES = int(os.getenv("MAX_WORD_PAGES", "30"))     # PDF -> Word page cap (it is CPU heavy)
 MAX_EXCEL_PAGES = int(os.getenv("MAX_EXCEL_PAGES", "50"))
+# PDF-to-Excel may run OCRmyPDF plus coordinate TSV and character-box passes.
+EXCEL_TESSERACT_TIMEOUT = max(30, int(os.getenv("PDF_EXCEL_TESSERACT_TIMEOUT", "180")))
+EXCEL_TIMEOUT = max(TIMEOUT, 3 * EXCEL_TESSERACT_TIMEOUT + 120)
 HTML_MAX_MB = int(os.getenv("HTML_MAX_MB", "5"))             # HTML to PDF: biggest HTML file
 HTML_MAX_PAGES = int(os.getenv("HTML_MAX_PAGES", "100"))     # HTML to PDF: page cap
 HTML_TIMEOUT = int(os.getenv("HTML_TIMEOUT", "60"))          # HTML to PDF: seconds   # PDF -> Excel page cap
@@ -540,9 +543,9 @@ def pdf_to_excel(workdir: Path, src: Path):
     out = workdir / "output.xlsx"
     try:
         r = run_limited([sys.executable, str(Path(__file__).with_name("worker.py")), "excel", str(src), str(out), str(MAX_EXCEL_PAGES)],
-                           capture_output=True, text=True, timeout=TIMEOUT)
+                           capture_output=True, text=True, timeout=EXCEL_TIMEOUT)
     except subprocess.TimeoutExpired:
-        raise HTTPException(504, "Conversion timed out. Try a smaller file.")
+        raise HTTPException(504, "PDF-to-Excel conversion timed out. Try a smaller file or use OCR PDF first.")
     if r.returncode == 2:
         raise HTTPException(422, "No readable text or transaction tables were found, even after automatic OCR. Please check the PDF or try OCR PDF manually.")
     if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
