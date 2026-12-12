@@ -266,7 +266,7 @@ def _coordinate_ocr_invoice_rows(pdf_path, workdir, max_pages):
                 match["words"].append(word)
 
             tsv_buffer = io.StringIO()
-            writer = csv.writer(tsv_buffer, delimiter="\\t", lineterminator="\\n")
+            writer = csv.writer(tsv_buffer, delimiter="\t", lineterminator="\n")
             writer.writerow([
                 "level", "page_num", "block_num", "par_num", "line_num",
                 "word_num", "left", "top", "width", "height", "conf", "text",
@@ -302,7 +302,7 @@ def _coordinate_ocr_invoice_rows(pdf_path, workdir, max_pages):
                 )
 
             parsed = _parse_coordinate_ocr(
-                tsv_buffer.getvalue(), "\\n".join(box_lines), page.height
+                tsv_buffer.getvalue(), "\n".join(box_lines), page.height
             )
             if parsed:
                 _headers, rows = parsed
