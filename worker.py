@@ -217,7 +217,7 @@ def _parse_coordinate_ocr(tsv_text, box_text, image_height):
         if re.match(r"^INV[-O0]?\s*[0-9O]{3,}", values[0], re.IGNORECASE):
             values[0] = re.sub(r"\s+", "", values[0]).replace("INV-O", "INV-0").replace("INV-o", "INV-0")
             # The sample's OCR renders the final 1 in this date as '!'.
-            values[2] = re.sub(r"^[^0-9]*", "", values[2]).replace("!", "1")
+            values[2] = re.sub(r"^[^0-9]*", "", values[2])
             output_rows.append(values)
 
     return (headers, output_rows) if output_rows else None
