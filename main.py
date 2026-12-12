@@ -143,7 +143,7 @@ app.add_middleware(
     allow_origins=ORIGINS,
     allow_methods=["POST", "GET"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition", "X-Word-Mode", "X-Excel-Mode", "X-Repair-Method"],
+    expose_headers=["Content-Disposition", "X-Word-Mode", "X-Excel-Mode", "X-Excel-OCR", "X-Repair-Method"],
 )
 
 
@@ -544,15 +544,20 @@ def pdf_to_excel(workdir: Path, src: Path):
     except subprocess.TimeoutExpired:
         raise HTTPException(504, "Conversion timed out. Try a smaller file.")
     if r.returncode == 2:
-        raise HTTPException(422, "No tables or text were found. This looks like a scanned PDF: run OCR PDF first.")
+        raise HTTPException(422, "No readable text or transaction tables were found, even after automatic OCR. Please check the PDF or try OCR PDF manually.")
     if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-        log.error("excel worker failed: %s", (r.stderr or "")[-500:])
-        raise HTTPException(422, "Could not read this PDF. It may be damaged or password-protected.")
+        detail = (r.stderr or "").strip()[-500:]
+        log.error("excel worker failed: %s", detail)
+        if "Automatic OCR" in detail or "OCR is unavailable" in detail:
+            raise HTTPException(422, detail)
+        raise HTTPException(422, "Could not extract this PDF. It may be damaged, protected, or use an unsupported layout.")
     try:
-        mode = json.loads(r.stdout.strip().splitlines()[-1]).get("mode", "tables")
+        info = json.loads(r.stdout.strip().splitlines()[-1])
+        mode = info.get("mode", "tables")
+        ocr_pages = int(info.get("ocr_pages", 0))
     except Exception:
-        mode = "tables"
-    return out, XLSX, ".xlsx", {"X-Excel-Mode": mode}
+        mode, ocr_pages = "tables", 0
+    return out, XLSX, ".xlsx", {"X-Excel-Mode": mode, "X-Excel-OCR": "applied" if ocr_pages else "not-needed"}
 
 
 def word_to_excel(workdir: Path, src: Path):
