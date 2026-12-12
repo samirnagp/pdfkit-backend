@@ -17,6 +17,8 @@ import sys
 from pathlib import Path
 
 NUM = re.compile(r"^-?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$")
+# One setting controls every Tesseract invocation used by PDF-to-Excel.
+EXCEL_TESSERACT_TIMEOUT = max(30, int(os.getenv("PDF_EXCEL_TESSERACT_TIMEOUT", "180")))
 
 
 def to_cell(value):
@@ -63,11 +65,11 @@ def _ocr_pdf_if_needed(src, workdir, max_pages):
     language = os.getenv("PDF_EXCEL_OCR_LANG", "eng")
     command = [
         "ocrmypdf", "--skip-text", "--optimize", "0",
-        "--tesseract-timeout", "60", "--max-image-mpixels", "100",
+        "--tesseract-timeout", str(EXCEL_TESSERACT_TIMEOUT), "--max-image-mpixels", "100",
         "-l", language, str(src), str(ocr_path),
     ]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=240)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=max(240, EXCEL_TESSERACT_TIMEOUT + 60))
     except FileNotFoundError:
         raise RuntimeError("OCR is unavailable on this server. Please try the OCR PDF tool first.")
     except subprocess.TimeoutExpired:
@@ -248,11 +250,11 @@ def _coordinate_ocr_invoice_rows(pdf_path, workdir, max_pages):
         image_height = struct.unpack(">I", image_bytes[20:24])[0]
         tsv = subprocess.run(
             ["tesseract", str(image_path), "stdout", "--psm", "6", "tsv"],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, timeout=EXCEL_TESSERACT_TIMEOUT + 30,
         )
         boxes = subprocess.run(
             ["tesseract", str(image_path), "stdout", "--psm", "6", "makebox"],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, timeout=EXCEL_TESSERACT_TIMEOUT + 30,
         )
         if tsv.returncode != 0 or boxes.returncode != 0:
             return None
