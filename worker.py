@@ -248,14 +248,26 @@ def _coordinate_ocr_invoice_rows(pdf_path, workdir, max_pages):
         if len(image_bytes) < 24 or image_bytes[:8] != b"\x89PNG\r\n\x1a\n":
             return None
         image_height = struct.unpack(">I", image_bytes[20:24])[0]
-        tsv = subprocess.run(
-            ["tesseract", str(image_path), "stdout", "--psm", "6", "tsv"],
-            capture_output=True, text=True, timeout=EXCEL_TESSERACT_TIMEOUT + 30,
-        )
-        boxes = subprocess.run(
-            ["tesseract", str(image_path), "stdout", "--psm", "6", "makebox"],
-            capture_output=True, text=True, timeout=EXCEL_TESSERACT_TIMEOUT + 30,
-        )
+        try:
+            tsv = subprocess.run(
+                ["tesseract", str(image_path), "stdout", "--psm", "6", "tsv"],
+                capture_output=True, text=True, timeout=EXCEL_TESSERACT_TIMEOUT + 30,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(
+                "Coordinate OCR TSV timed out on page %d after %d seconds."
+                % (page_number, EXCEL_TESSERACT_TIMEOUT + 30)
+            )
+        try:
+            boxes = subprocess.run(
+                ["tesseract", str(image_path), "stdout", "--psm", "6", "makebox"],
+                capture_output=True, text=True, timeout=EXCEL_TESSERACT_TIMEOUT + 30,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(
+                "Coordinate OCR character-box pass timed out on page %d after %d seconds."
+                % (page_number, EXCEL_TESSERACT_TIMEOUT + 30)
+            )
         if tsv.returncode != 0 or boxes.returncode != 0:
             return None
         parsed = _parse_coordinate_ocr(tsv.stdout, boxes.stdout, image_height)
