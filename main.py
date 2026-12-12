@@ -40,7 +40,7 @@ MAX_WORD_PAGES = int(os.getenv("MAX_WORD_PAGES", "30"))     # PDF -> Word page c
 MAX_EXCEL_PAGES = int(os.getenv("MAX_EXCEL_PAGES", "50"))
 # PDF-to-Excel may run OCRmyPDF plus coordinate TSV and character-box passes.
 EXCEL_TESSERACT_TIMEOUT = max(30, int(os.getenv("PDF_EXCEL_TESSERACT_TIMEOUT", "180")))
-EXCEL_TIMEOUT = max(TIMEOUT, 3 * EXCEL_TESSERACT_TIMEOUT + 120)
+EXCEL_TIMEOUT = max(TIMEOUT, 3 * EXCEL_TESSERACT_TIMEOUT + 180)
 HTML_MAX_MB = int(os.getenv("HTML_MAX_MB", "5"))             # HTML to PDF: biggest HTML file
 HTML_MAX_PAGES = int(os.getenv("HTML_MAX_PAGES", "100"))     # HTML to PDF: page cap
 HTML_TIMEOUT = int(os.getenv("HTML_TIMEOUT", "60"))          # HTML to PDF: seconds   # PDF -> Excel page cap
@@ -551,7 +551,7 @@ def pdf_to_excel(workdir: Path, src: Path):
     if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
         detail = (r.stderr or "").strip()[-500:]
         log.error("excel worker failed: %s", detail)
-        if "Automatic OCR" in detail or "OCR is unavailable" in detail:
+        if "Automatic OCR" in detail or "OCR is unavailable" in detail or "Coordinate OCR" in detail:
             raise HTTPException(422, detail)
         raise HTTPException(422, "Could not extract this PDF. It may be damaged, protected, or use an unsupported layout.")
     try:
