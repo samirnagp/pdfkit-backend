@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       fonts-liberation fonts-dejavu-core \
       poppler-utils ghostscript qpdf \
       tesseract-ocr tesseract-ocr-eng tesseract-ocr-hin \
-      libglib2.0-0 \
+      libglib2.0-0 libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -d /home/app app
